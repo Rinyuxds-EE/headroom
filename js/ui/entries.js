@@ -1,105 +1,140 @@
-// 明細頁（SPEC 第 6 節「明細」）
-// 某個月的所有記錄，日期由新到舊，同一天放在一起並顯示當日小計；可以依類別篩選；點一筆可以編輯或刪除
+// 明細頁（SPEC 7、3.3、第 6 節）：用 ‹ › 切換期，標題顯示起訖日；第一期之前可以看「舊版記帳」（只能看）
 
 import {
-  formatAmount, filterEntries, groupEntriesByDay, entryMonthRange, weekdayLabel,
+  formatAmount, groupByDay, entriesOfPeriod, periodCanSpend, periodRange, shortDate, weekdayLabel, monthOf,
 } from '../calc.js';
-import { escapeHtml } from './dom.js';
-import { monthSwitchHtml, nextViewMonth } from './month-switch.js';
-import { openEntryPanel } from './entry-panel.js';
+import { escapeHtml, toast } from './dom.js';
 
-// 切換分頁再回來時，保留看的月份和篩選
-const view = { month: null, filter: 'all' };
+// 切換分頁再回來時保留看的期；null = 目前這一期，'legacy' = 舊版記帳
+const view = { index: null };
 
-// ctx：{ getData(), commit(), today, currentMonth, refresh() }
 export function renderEntries(root, ctx) {
   const el = document.createElement('div');
   root.replaceChildren(el);
+  const draw = () => { el.innerHTML = pageHtml(ctx); };
 
   el.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
-    if (btn.dataset.action === 'prevMonth' || btn.dataset.action === 'nextMonth') {
-      const data = ctx.getData();
-      const range = entryMonthRange(data.entries, data.settings.startMonth, ctx.currentMonth);
-      const next = nextViewMonth(btn.dataset.action, view.month, range, data.settings.startMonth);
-      if (next) {
-        view.month = next;
-        draw(el, ctx);
-      }
+    const data = ctx.getData();
+    const last = data.periods.length - 1;
+    const cur = view.index === null ? last : view.index;
+    if (btn.dataset.action === 'prev') {
+      if (cur === 'legacy') return;
+      if (cur > 0) view.index = cur - 1;
+      else if (data.legacy && data.legacy.entries.length) view.index = 'legacy';
+      else { toast('已經是第一期'); return; }
+      draw();
+    } else if (btn.dataset.action === 'next') {
+      if (cur === 'legacy') view.index = data.periods.length ? 0 : 'legacy';
+      else if (cur < last) view.index = cur + 1 === last ? null : cur + 1;
+      else { toast('已經是這一期'); return; }
+      draw();
     } else if (btn.dataset.action === 'edit') {
-      const entry = ctx.getData().entries.find((x) => x.id === btn.dataset.id);
-      if (entry) openEntryPanel(ctx, { entry, onDone: ctx.refresh });
+      const entry = data.entries.find((x) => x.id === btn.dataset.id);
+      if (entry) ctx.openAdd(entry);
     }
   });
-  el.addEventListener('change', (e) => {
-    if (e.target.dataset.field === 'filter') {
-      view.filter = e.target.value;
-      draw(el, ctx);
-    }
-  });
-
-  draw(el, ctx);
+  draw();
 }
 
-// 類別顯示名稱
-function categoryLabel(entry, categories) {
-  if (entry.kind === 'living') return '生活費';
-  if (entry.kind === 'flex') return '彈性';
-  const cat = categories.find((c) => c.id === entry.categoryId);
-  return cat ? cat.name : '（未知類別）';
+function dayLabel(date, today) {
+  if (date === today) return `今天 ${shortDate(date)}`;
+  return `週${weekdayLabel(date)} ${shortDate(date)}`;
 }
 
-function draw(el, ctx) {
+function entryNote(e) {
+  if (e.note) return escapeHtml(e.note);
+  return e.isDate ? '約會' : '<span class="faint">沒有備註</span>';
+}
+
+function pageHtml(ctx) {
   const data = ctx.getData();
-  const range = entryMonthRange(data.entries, data.settings.startMonth, ctx.currentMonth);
+  const last = data.periods.length - 1;
+  const hasLegacy = !!(data.legacy && data.legacy.entries.length);
+  if (view.index !== null && view.index !== 'legacy' && view.index > last) view.index = null;
+  if (view.index === 'legacy' && !hasLegacy) view.index = null;
 
-  // 看的月份超出範圍（例如第一次進來，或月份換了）就回到本月
-  if (!view.month || view.month < range.min || view.month > range.max) view.month = range.max;
+  if (last < 0 && !hasLegacy) {
+    return `<div class="page"><div class="top"><h1>明細</h1></div>
+      <p class="empty">做完第一次對帳才開始記帳。</p></div>`;
+  }
+  if (view.index === 'legacy' || last < 0) return legacyHtml(data, last >= 0);
 
-  // 篩選的類別被刪掉了，就回到「全部」
-  const filterOptions = [
-    { value: 'all', label: '全部類別' },
-    { value: 'living', label: '生活費' },
-    { value: 'flex', label: '彈性' },
-    ...data.categories.map((c) => ({
-      value: `category:${c.id}`,
-      label: c.archived ? `${c.name}（已封存）` : c.name,
-    })),
-  ];
-  if (!filterOptions.some((o) => o.value === view.filter)) view.filter = 'all';
+  const index = view.index === null ? last : view.index;
+  const period = data.periods[index];
+  const range = periodRange(period);
+  const entries = entriesOfPeriod(data.entries, data.periods, index);
+  const spent = entries.reduce((s, e) => s + e.amount, 0);
+  const canSpend = periodCanSpend(data, index).canSpend;
+  const canPrev = index > 0 || hasLegacy;
+  const groups = groupByDay(entries);
 
-  const groups = groupEntriesByDay(filterEntries(data.entries, view.month, view.filter));
-  const monthTotal = groups.reduce((sum, g) => sum + g.total, 0);
-
-  el.innerHTML = `
+  return `
   <div class="page">
-    <h1 class="page-title">明細</h1>
+    <div class="top"><h1>明細</h1>
+      <div class="period-nav">
+        <button data-action="prev" aria-label="上一期" aria-disabled="${!canPrev}">‹</button>
+        <span class="n">${shortDate(range.start)}–${shortDate(range.end)}</span>
+        <button data-action="next" aria-label="下一期" aria-disabled="${index === last}">›</button>
+      </div>
+    </div>
+    <div class="sum-head">
+      <div><div class="label">這期已花</div><div class="n" style="font-size:32px;font-weight:600;margin-top:2px">${formatAmount(spent)}</div></div>
+      <div style="text-align:right"><div class="label">這期可花</div><div class="n muted" style="font-size:20px;margin-top:2px">${formatAmount(canSpend)}</div></div>
+    </div>
+    ${groups.length === 0 ? '<p class="empty">這期還沒有記帳，按下面的＋記一筆。</p>' : groups.map((g) => `
+      <div class="day">
+        <div class="day-head"><span>${dayLabel(g.date, ctx.today)}</span><span class="n">${formatAmount(g.total)}</span></div>
+        ${g.entries.map((e) => `
+          <button class="entry" data-action="edit" data-id="${escapeHtml(e.id)}">
+            <span class="note">${e.isDate ? '<span class="pink-dot" aria-label="約會"></span>' : ''}${entryNote(e)}</span>
+            <span class="n">${formatAmount(e.amount)}</span>
+          </button>`).join('')}
+      </div>`).join('')}
+  </div>`;
+}
 
-    ${monthSwitchHtml(view.month, range, ctx.currentMonth)}
+// 舊版記帳（只能看，不能改）：依月份分組，顯示日期、備註、金額、舊類別名稱
+function legacyHtml(data, hasPeriods) {
+  const legacy = data.legacy;
+  const catName = (e) => {
+    if (e.kind === 'living') return '生活費';
+    if (e.kind === 'flex') return '彈性';
+    const c = legacy.categories.find((x) => x.id === e.categoryId);
+    return c ? c.name : '未知類別';
+  };
+  const byMonth = new Map();
+  [...legacy.entries]
+    .sort((a, b) => (a.date === b.date ? ((a.createdAt || '') < (b.createdAt || '') ? 1 : -1) : (a.date < b.date ? 1 : -1)))
+    .forEach((e) => {
+      const m = monthOf(e.date);
+      if (!byMonth.has(m)) byMonth.set(m, []);
+      byMonth.get(m).push(e);
+    });
+  const total = legacy.entries.reduce((s, e) => s + e.amount, 0);
 
-    <select class="input select" data-field="filter" aria-label="依類別篩選">
-      ${filterOptions.map((o) => `<option value="${escapeHtml(o.value)}" ${o.value === view.filter ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
-    </select>
-
-    ${groups.length === 0
-      ? `<p class="empty">${view.filter === 'all' ? '這個月還沒有記錄，按右下角的＋記一筆。' : '這個類別這個月沒有記錄。'}</p>`
-      : `
-      <div class="total">合計 <span class="num">${formatAmount(monthTotal)}</span></div>
-      ${groups.map((g) => `
-        <section class="day-group">
-          <div class="day-header">
-            <span><span class="num">${g.date.slice(5).replace('-', '/')}</span>（${weekdayLabel(g.date)}）</span>
-            <span>小計 <span class="num">${formatAmount(g.total)}</span></span>
-          </div>
-          ${g.entries.map((e) => `
-            <button class="entry-row" data-action="edit" data-id="${escapeHtml(e.id)}">
-              <span class="entry-main">
-                <span class="entry-cat">${escapeHtml(categoryLabel(e, data.categories))}</span>
-                ${e.note ? `<span class="entry-note">${escapeHtml(e.note)}</span>` : ''}
-              </span>
-              <span class="num entry-amount">${formatAmount(e.amount)}</span>
-            </button>`).join('')}
-        </section>`).join('')}`}
+  return `
+  <div class="page">
+    <div class="top"><h1>明細</h1>
+      <div class="period-nav">
+        <button data-action="prev" aria-label="上一期" aria-disabled="true">‹</button>
+        <span>舊版記帳</span>
+        <button data-action="next" aria-label="下一期" aria-disabled="${!hasPeriods}">›</button>
+      </div>
+    </div>
+    <div class="sum-head">
+      <div><div class="label">舊版記帳合計（${legacy.entries.length} 筆）</div><div class="n" style="font-size:32px;font-weight:600;margin-top:2px">${formatAmount(total)}</div></div>
+    </div>
+    <p class="hint" style="margin-top:-8px">升級前記的帳，只能看、不能改，也不參與任何計算。</p>
+    ${[...byMonth.entries()].map(([m, list]) => `
+      <div class="day">
+        <div class="day-head"><span>${Number(m.slice(0, 4))} 年 ${Number(m.slice(5))} 月</span><span class="n">${formatAmount(list.reduce((s, e) => s + e.amount, 0))}</span></div>
+        ${list.map((e) => `
+          <div class="entry readonly">
+            <span class="note"><span class="n faint">${shortDate(e.date)}</span>${e.note ? escapeHtml(e.note) : ''}<span class="faint">${escapeHtml(catName(e))}</span></span>
+            <span class="n">${formatAmount(e.amount)}</span>
+          </div>`).join('')}
+      </div>`).join('')}
   </div>`;
 }

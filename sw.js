@@ -3,7 +3,7 @@
 // ⚠️ 每次修改任何檔案、要重新上傳之前，都要把下面的 CACHE_VERSION 數字加 1。
 //    手機只會在這個檔案有變的時候才下載新版本；沒改版本號，手機會一直用舊的檔案。
 
-const CACHE_VERSION = 'headroom-v4';
+const CACHE_VERSION = 'headroom-v5';
 
 // 要存在手機裡的檔案（測試頁不需要）。新增檔案時記得加進來
 const FILES = [
@@ -18,15 +18,16 @@ const FILES = [
   './js/calc.js',
   './js/storage.js',
   './js/donut.js',
-  './js/trend.js',
+  './js/ui/add.js',
   './js/ui/backup.js',
-  './js/ui/balance.js',
+  './js/ui/check.js',
+  './js/ui/debt.js',
   './js/ui/dom.js',
   './js/ui/entries.js',
-  './js/ui/entry-panel.js',
   './js/ui/home.js',
-  './js/ui/month-switch.js',
+  './js/ui/plan.js',
   './js/ui/settings.js',
+  './js/ui/trip.js',
 ];
 
 // 安裝：一次把所有檔案下載存好（cache: 'reload' 確保拿到伺服器上最新的，不是瀏覽器暫存）

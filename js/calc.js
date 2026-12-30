@@ -1,58 +1,75 @@
-// Headroom 計算模組
-// 所有計算都是純函式：只看傳進來的參數，不讀寫畫面或 localStorage。
-// 規則見 SPEC.md 第 4 節。金額一律是整數。
+// Headroom v2 計算模組（SPEC 第 4 節）
+// 全部是純函式：只看傳進來的參數，不碰畫面、不碰 localStorage、不自己讀現在時間。
+// 金額一律整數；年繳攤提用 round，其餘除法一律 floor。
 
-// ───────────── 日期與月份工具 ─────────────
+// ───────────── 日期工具 ─────────────
 
-// 把 "YYYY-MM" 拆成 { year, month }（month 是 1–12）
-function parseMonth(month) {
-  const [year, mon] = month.split('-').map(Number);
-  return { year, month: mon };
-}
-
-// 補零成兩位數
 function pad2(n) {
   return String(n).padStart(2, '0');
 }
 
-// 某個月有幾天，例如 "2026-11" → 30、"2028-02" → 29
-export function daysInMonth(month) {
-  const { year, month: mon } = parseMonth(month);
-  // 下個月的第 0 天 = 這個月的最後一天
-  return new Date(year, mon, 0).getDate();
+// "YYYY-MM-DD" → 從 1970-01-01 起算的第幾天（用 UTC 算，避免時區和日光節約時間的影響）
+function dayNumber(date) {
+  const [y, m, d] = date.split('-').map(Number);
+  return Math.round(Date.UTC(y, m - 1, d) / 86400000);
+}
+
+// 兩個日期相差幾天（to − from）
+export function daysBetween(from, to) {
+  return dayNumber(to) - dayNumber(from);
+}
+
+// 日期加減天數
+export function addDays(date, n) {
+  const t = new Date((dayNumber(date) + n) * 86400000);
+  return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`;
 }
 
 // 月份加減，例如 addMonths("2026-12", 1) → "2027-01"
 export function addMonths(month, n) {
-  const { year, month: mon } = parseMonth(month);
-  const total = year * 12 + (mon - 1) + n;
-  const newYear = Math.floor(total / 12);
-  const newMonth = total - newYear * 12 + 1;
-  return `${newYear}-${pad2(newMonth)}`;
+  const [y, m] = month.split('-').map(Number);
+  const total = y * 12 + (m - 1) + n;
+  const ny = Math.floor(total / 12);
+  return `${ny}-${pad2(total - ny * 12 + 1)}`;
 }
 
-// 兩個月份相差幾個月（to − from），例如 ("2026-10", "2026-12") → 2
+// 兩個月份相差幾個月（to − from）
 export function monthDiff(from, to) {
-  const a = parseMonth(from);
-  const b = parseMonth(to);
-  return (b.year * 12 + b.month) - (a.year * 12 + a.month);
+  const [ay, am] = from.split('-').map(Number);
+  const [by, bm] = to.split('-').map(Number);
+  return (by * 12 + bm) - (ay * 12 + am);
 }
 
-// 從日期 "YYYY-MM-DD" 取出月份 "YYYY-MM"
+// "YYYY-MM-DD" → "YYYY-MM"
 export function monthOf(date) {
   return date.slice(0, 7);
 }
 
-// 把 Date 物件轉成當地時間的 "YYYY-MM-DD"
-// （不用 toISOString，因為那是 UTC 時間，台灣早上 8 點前會變成前一天）
+// Date 物件 → 當地日期 "YYYY-MM-DD"（不用 toISOString，那是 UTC，台灣早上 8 點前會變成前一天）
 export function toDateString(dateObj) {
   return `${dateObj.getFullYear()}-${pad2(dateObj.getMonth() + 1)}-${pad2(dateObj.getDate())}`;
 }
 
+// 星期幾，例如 "2027-01-12" → "二"
+export function weekdayLabel(date) {
+  const t = new Date(dayNumber(date) * 86400000);
+  return '日一二三四五六'[t.getUTCDay()];
+}
+
+// "2027-01-12" → "1/12"
+export function shortDate(date) {
+  return `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
+}
+
+// 檢查日期字串是不是真的存在，例如 2027-02-30 不存在
+export function isValidDate(date) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  return addDays(date, 0) === date;
+}
+
 // ───────────── 金額 ─────────────
 
-// 把使用者輸入的文字轉成金額（0 以上的整數），可以有千分位逗號
-// 不合法時回傳 null
+// 使用者輸入的文字 → 0 以上的整數（可以有千分位逗號）；不合法回傳 null
 export function parseAmount(text) {
   const s = String(text).trim().replace(/,/g, '');
   if (!/^\d+$/.test(s)) return null;
@@ -65,357 +82,554 @@ export function formatAmount(n) {
   return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
-// ───────────── 固定支出 ─────────────
+// ───────────── 4.1 本期要先留的錢 ─────────────
 
-// 年繳項目每月攤提的金額：round(金額 ÷ 12)
+// 年繳攤提：round(金額 ÷ 12)
 export function yearlyMonthly(amount) {
   return Math.round(amount / 12);
 }
 
-// 單一固定支出項目每月要扣多少
-export function fixedItemMonthly(item) {
+// 固定支出或會員訂閱的一項，每期扣多少
+export function itemMonthly(item) {
   return item.cycle === 'yearly' ? yearlyMonthly(item.amount) : item.amount;
 }
 
-// 固定支出合計
-export function fixedTotal(fixedExpenses) {
-  return fixedExpenses.reduce((sum, item) => sum + fixedItemMonthly(item), 0);
+// 固定支出或會員訂閱的合計
+export function itemsTotal(items) {
+  return (items || []).reduce((sum, item) => sum + itemMonthly(item), 0);
 }
 
-// 這個月要繳費的年繳項目（給首頁提醒用）
-export function yearlyDueThisMonth(fixedExpenses, month) {
-  const { month: mon } = parseMonth(month);
-  return fixedExpenses.filter((item) => item.cycle === 'yearly' && item.dueMonth === mon);
+// 這個薪水月份要繳全額的年繳項目（首頁提醒用）
+export function yearlyDue(items, salaryMonth) {
+  const mon = Number(salaryMonth.slice(5, 7));
+  return (items || []).filter((item) => item.cycle === 'yearly' && item.dueMonth === mon);
 }
 
-// ───────────── 分期 ─────────────
+// 分期在這個薪水月份是第幾期（從 1 開始）；不在期間內回傳 null
+export function installmentIndex(inst, salaryMonth) {
+  const k = monthDiff(inst.firstMonth, salaryMonth) + 1;
+  return k >= 1 && k <= inst.periods ? k : null;
+}
 
-// 這筆分期在這個月扣多少；這個月不在扣款期間就回傳 0
-export function installmentAmountForMonth(inst, month) {
-  const k = monthDiff(inst.firstMonth, month); // 第 k+1 期
-  if (k < 0 || k >= inst.periods) return 0;
+// 分期在這個薪水月份扣多少（有個別調整就用調整後的）
+export function installmentAmount(inst, salaryMonth) {
+  if (installmentIndex(inst, salaryMonth) === null) return 0;
   const overrides = inst.overrides || {};
-  return month in overrides ? overrides[month] : inst.amountPerPeriod;
+  return salaryMonth in overrides ? overrides[salaryMonth] : inst.amountPerPeriod;
 }
 
-// 這筆分期到了這個月是否已經繳完（最後一期已經過了）
-export function isInstallmentFinished(inst, month) {
-  return monthDiff(inst.firstMonth, month) >= inst.periods;
+// 分期到了這個薪水月份是否已經繳完
+export function isInstallmentFinished(inst, salaryMonth) {
+  return monthDiff(inst.firstMonth, salaryMonth) >= inst.periods;
 }
 
-// 本月分期合計
-export function installmentsTotal(installments, month) {
-  return installments.reduce((sum, inst) => sum + installmentAmountForMonth(inst, month), 0);
+// 分期合計
+export function installmentsTotal(installments, salaryMonth) {
+  return (installments || []).reduce((sum, inst) => sum + installmentAmount(inst, salaryMonth), 0);
 }
 
-// ───────────── 月份設定（快照或目前設定） ─────────────
-
-// 取得某個月計算要用的設定：有快照就用快照，沒有就用目前設定（SPEC 4.2）
-// 會員訂閱是後來才加的功能：舊資料、舊快照沒有 subscriptions，就當作沒有訂閱
-export function resolveMonthConfig(data, month) {
-  const monthData = (data.months && data.months[month]) || {};
-  const snapshot = monthData.snapshot || null;
-  const source = snapshot || {
-    defaultSalary: data.settings.defaultSalary,
-    dailyLiving: data.settings.dailyLiving,
-    fixedExpenses: data.fixedExpenses,
-    subscriptions: data.subscriptions,
-  };
-
-  // 該月手動設定的月薪優先；null 就用預設月薪
-  const salary = monthData.salary != null ? monthData.salary : source.defaultSalary;
-
+// 一期的計畫（SPEC 4.1、4.2）
+// input：{ salary, extraIncome: [{amount}], fixedExpenses, subscriptions, installments, familyMeal, salaryMonth }
+export function calcPlan(input) {
+  const salary = input.salary;
+  const extra = (input.extraIncome || []).reduce((sum, x) => sum + x.amount, 0);
+  const fixed = itemsTotal(input.fixedExpenses);
+  const subscriptions = itemsTotal(input.subscriptions);
+  const installments = installmentsTotal(input.installments, input.salaryMonth);
+  const meal = input.familyMeal;
+  // 薪水自由池：不含額外收入（額外收入全額加進可以花，不按天數打折，見 SPEC 4.2）
+  const salaryPool = salary - fixed - subscriptions - installments - meal;
   return {
     salary,
-    dailyLiving: source.dailyLiving,
-    fixedExpenses: source.fixedExpenses || [],
-    subscriptions: source.subscriptions || [],
-    extraIncome: monthData.extraIncome || [],
+    extra,
+    income: salary + extra,
+    fixed,
+    subscriptions,
+    installments,
+    meal,
+    salaryPool,
+    pool: salaryPool + extra,   // 4.1 的「自由池」
   };
 }
 
-// ───────────── 記帳加總 ─────────────
+// ───────────── 4.2 對帳 ─────────────
 
-// 把某個月的記帳分成生活費、彈性、各自訂類別加總
-export function sumEntries(entries, categories, month) {
-  let living = 0;
-  let flex = 0;
-  const byCategory = new Map(); // categoryId → 金額
-
-  for (const entry of entries) {
-    if (monthOf(entry.date) !== month) continue;
-    if (entry.kind === 'living') living += entry.amount;
-    else if (entry.kind === 'flex') flex += entry.amount;
-    else if (entry.kind === 'category') {
-      byCategory.set(entry.categoryId, (byCategory.get(entry.categoryId) || 0) + entry.amount);
-    }
-  }
-
-  // 依類別清單的順序輸出（含已封存的類別）
-  const categorySpent = [];
-  for (const cat of categories) {
-    if (byCategory.has(cat.id)) {
-      categorySpent.push({ id: cat.id, name: cat.name, amount: byCategory.get(cat.id) });
-      byCategory.delete(cat.id);
-    }
-  }
-  // 理論上不會發生（類別不能刪除），但資料異常時仍然要算進去，不能讓錢消失
-  for (const [id, amount] of byCategory) {
-    categorySpent.push({ id, name: '（未知類別）', amount });
-  }
-
-  return { living, flex, categorySpent };
+// 薪水月份的預定對帳日和下次對帳日
+export function checkDates(salaryMonth, checkDay) {
+  return {
+    scheduled: `${salaryMonth}-${pad2(checkDay)}`,
+    next: `${addMonths(salaryMonth, 1)}-${pad2(checkDay)}`,
+  };
 }
 
-// ───────────── 記帳記錄（明細頁、記帳面板） ─────────────
-
-// 這個類別在任何月份是否有記錄（有記錄就只能封存，不能刪除）
-export function categoryHasEntries(entries, categoryId) {
-  return entries.some((e) => e.kind === 'category' && e.categoryId === categoryId);
+// 勾選「已經轉出去」的項目要加回多少（年繳加回本期扣的 round(金額 ÷ 12)，分期加回該薪水月份的金額）
+export function paidAddBack(paidIds, { fixedExpenses, subscriptions, installments, salaryMonth }) {
+  const ids = new Set(paidIds || []);
+  let sum = 0;
+  for (const item of [...(fixedExpenses || []), ...(subscriptions || [])]) {
+    if (ids.has(item.id)) sum += itemMonthly(item);
+  }
+  for (const inst of installments || []) {
+    if (ids.has(inst.id)) sum += installmentAmount(inst, salaryMonth);
+  }
+  return sum;
 }
 
-// 星期幾，例如 "2026-11-07" → "六"
-export function weekdayLabel(date) {
-  const [y, m, d] = date.split('-').map(Number);
-  return '日一二三四五六'[new Date(y, m - 1, d).getDay()];
+// 對帳日比預定對帳日晚超過 3 天時，會員訂閱和分期也列進「已經付掉或刷掉的」
+export function isLateCheck(salaryMonth, checkDay, checkDate) {
+  return daysBetween(checkDates(salaryMonth, checkDay).scheduled, checkDate) > 3;
 }
 
-// 檢查記帳日期（SPEC 3.6）；可以用回傳 null，不行回傳原因
-// originalDate：編輯舊記錄時原本的日期；沒改日期就一律允許（即使開始使用月份後來改晚了）
-export function entryDateProblem(date, today, startMonth, originalDate = null) {
-  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return '日期格式錯誤';
-  const [y, m, d] = date.split('-').map(Number);
-  const check = new Date(y, m - 1, d);
-  if (check.getFullYear() !== y || check.getMonth() !== m - 1 || check.getDate() !== d) return '日期不存在';
-  if (date === originalDate) return null;
+// 對帳計算
+// input：{ plan（calcPlan 的結果）, salaryMonth, checkDay, checkDate, bank, bill, paidAmount }
+export function calcCheck(input) {
+  const { scheduled, next } = checkDates(input.salaryMonth, input.checkDay);
+  const N = daysBetween(scheduled, next);
+  const D = daysBetween(input.checkDate, next);
+  if (D < 1) return { ok: false, N, D, next };
+
+  const k = Math.min(D, N);
+  const { plan } = input;
+  const periodPool = Math.floor((plan.salaryPool * k) / N);
+  const periodMeal = Math.floor((plan.meal * k) / N);
+
+  const have = input.bank + input.paidAmount - input.bill;
+  const target = plan.salary - (plan.salaryPool - periodPool) - (plan.meal - periodMeal);
+  return {
+    ok: true,
+    N,
+    D,
+    k,
+    next,
+    periodPool,
+    periodMeal,
+    have,
+    target,
+    debt: Math.max(0, target - have),
+    saved: Math.max(0, have - target),
+  };
+}
+
+// 本期補回 = min(每期補回, 預支)；每期補回沒設定過（null）= 預支全額
+export function paybackFor(debt, paybackSetting) {
+  if (debt <= 0) return 0;
+  return paybackSetting == null ? debt : Math.min(paybackSetting, debt);
+}
+
+// 這一期可以花多少（計畫改了立刻影響本期，所以用現在的計畫重算）
+// input：{ plan, N, D, debt, paybackSetting }
+export function calcCanSpend(input) {
+  const k = Math.min(input.D, input.N);
+  const periodPool = Math.floor((input.plan.salaryPool * k) / input.N);
+  const payback = paybackFor(input.debt, input.paybackSetting);
+  return {
+    periodPool,
+    extra: input.plan.extra,
+    payback,
+    canSpend: periodPool + input.plan.extra - payback,
+  };
+}
+
+// 每期補回的 − ／ ＋：每次 500，最少 500，最多等於預支
+export function stepPayback(current, debt, direction) {
+  if (debt <= 0) return null;
+  const now = current == null ? debt : Math.min(current, debt);
+  const next = now + 500 * direction;
+  return Math.max(Math.min(500, debt), Math.min(debt, next));
+}
+
+// 照目前速度幾月歸零：本期薪水月份 + ceil(預支 ÷ 每期補回) 個月
+export function zeroMonth(salaryMonth, debt, payback) {
+  if (debt <= 0 || payback <= 0) return null;
+  return addMonths(salaryMonth, Math.ceil(debt / payback));
+}
+
+// ───────────── 薪水月份 ─────────────
+
+// 對帳頁薪水月份的預設值（SPEC 3.5）
+// 今天的月份；今天早於 5 號而且上個月還沒對帳，就用上個月；已經用過的月份往後找第一個沒用過的
+// usedMonths：已經對過帳的薪水月份；reuseMonth：出差回來可以再用一次的月份（沒有就是 null）
+export function defaultSalaryMonth(today, usedMonths, reuseMonth = null) {
+  const used = new Set(usedMonths);
+  const thisMonth = monthOf(today);
+  const prev = addMonths(thisMonth, -1);
+  let month = Number(today.slice(8, 10)) < 5 && !used.has(prev) ? prev : thisMonth;
+  while (used.has(month) && month !== reuseMonth) month = addMonths(month, 1);
+  return month;
+}
+
+// 這個薪水月份能不能拿來對帳（用過的不行，出差回來重開一期的那個月除外）
+export function canUseSalaryMonth(month, usedMonths, reuseMonth = null) {
+  return month === reuseMonth || !usedMonths.includes(month);
+}
+
+// ───────────── 記帳屬於哪一期 ─────────────
+
+// 記帳是不是在這次對帳之後：日期晚於對帳日，或同一天但在對帳完成之後才記的
+function isAfterCheck(entry, period) {
+  if (entry.date > period.checkDate) return true;
+  if (entry.date < period.checkDate) return false;
+  return Date.parse(entry.createdAt) >= Date.parse(period.checkAt);
+}
+
+// 記帳屬於第幾期（periods 依時間排序）；在第一期之前回傳 -1
+export function periodIndexOf(entry, periods) {
+  for (let i = periods.length - 1; i >= 0; i -= 1) {
+    if (isAfterCheck(entry, periods[i])) return i;
+  }
+  return -1;
+}
+
+// 某一期的所有記帳
+export function entriesOfPeriod(entries, periods, index) {
+  return entries.filter((e) => periodIndexOf(e, periods) === index);
+}
+
+// 記帳日期檢查（SPEC 3.1）：不能是未來，也不能早於第一期的對帳日；可以用回傳 null
+export function entryDateProblem(date, today, firstCheckDate) {
+  if (!isValidDate(date)) return '日期格式不正確';
   if (date > today) return '日期不能是未來的日子';
-  if (date < `${startMonth}-01`) return `日期不能早於開始使用月份（${startMonth}），可到設定修改`;
+  if (firstCheckDate && date < firstCheckDate) return `日期不能早於第一次對帳（${shortDate(firstCheckDate)}）`;
   return null;
 }
 
-// 篩選某個月的記錄；filter 是 'all'、'living'、'flex' 或 'category:<類別 id>'
-export function filterEntries(entries, month, filter = 'all') {
-  return entries.filter((e) => {
-    if (monthOf(e.date) !== month) return false;
-    if (filter === 'all') return true;
-    if (filter === 'living' || filter === 'flex') return e.kind === filter;
-    if (filter.startsWith('category:')) return e.kind === 'category' && e.categoryId === filter.slice(9);
-    return false;
-  });
+// ───────────── 4.3 每天能花多少 ─────────────
+
+// 每天能花多少，同時算「有約會」和「沒約會」兩種
+// input：{ canSpend, today, checkDate, nextCheckDate, entries（這一期的記帳）, dateBudget }
+export function calcDaily(input) {
+  const { canSpend, today, checkDate, nextCheckDate, entries, dateBudget } = input;
+  const D = daysBetween(checkDate, nextCheckDate);
+  const isCheckDay = today === checkDate;
+  const overdue = today > nextCheckDate;
+  const remaining = isCheckDay ? D : daysBetween(today, nextCheckDate) + 1;
+
+  const hasDateEntry = entries.some((e) => e.isDate);
+  const dateOption = dateBudget > 0 && !hasDateEntry;   // 「有約會」只在這時存在
+  const spent = entries.reduce((s, e) => s + e.amount, 0);
+  const todaySpent = entries.filter((e) => e.date === today && !e.isDate).reduce((s, e) => s + e.amount, 0);
+  const left = canSpend - spent;
+
+  const variant = (reserve) => {
+    if (overdue || remaining < 1) {
+      return { reserve, quota: 0, todayCan: 0, tomorrow: null, lastDay: false, shortfall: 0, leftAfterReserve: left - reserve };
+    }
+    const quota = Math.max(0, Math.floor((left + todaySpent - reserve) / remaining));
+    let tomorrow = null;
+    if (isCheckDay) {
+      // 對帳當天：新的一期從明天開始，共 D 天，所以除以 D（SPEC 4.3，決定於 2026-12-30）
+      tomorrow = Math.max(0, Math.floor((left - reserve) / D));
+    } else if (remaining > 1) {
+      tomorrow = Math.max(0, Math.floor((left - reserve) / (remaining - 1)));
+    }
+    const shortfall = reserve > 0 && left - reserve < 0 ? reserve - left : 0;
+    return {
+      reserve,
+      quota,
+      // 約會預算不夠時，今天還能花顯示 0（SPEC 4.3）
+      todayCan: shortfall > 0 ? 0 : quota - todaySpent,
+      tomorrow,
+      lastDay: !isCheckDay && remaining === 1,
+      shortfall,
+      leftAfterReserve: left - reserve,
+    };
+  };
+
+  return {
+    D,
+    remaining,
+    isCheckDay,
+    overdue,
+    // 已過天數（包含今天）÷ D，首頁圓環的白線用；對帳當天新的一期還沒開始，算 0
+    elapsedRatio: isCheckDay ? 0 : Math.min(1, Math.max(0, (D - remaining + 1) / D)),
+    spent,
+    todaySpent,
+    left,
+    hasDateEntry,
+    dateOption,
+    noDate: variant(0),
+    withDate: dateOption ? variant(dateBudget) : null,
+  };
 }
 
-// 依日期分組並算當日小計，日期由新到舊；同一天裡後記的排前面
-// 回傳 [{ date, total, entries }]
-export function groupEntriesByDay(entries) {
+// 首頁中間的狀態（SPEC 4.3 的表格，依序判斷，符合就停）
+// input：{ hasPeriod, tripState: 'none'|'active'|'returned', daily, withDateSelected }
+export function homeState(input) {
+  if (!input.hasPeriod) return 'first';
+  if (input.tripState !== 'none') return input.tripState === 'active' ? 'trip' : 'returned';
+  const d = input.daily;
+  if (d.overdue) return 'overdue';
+  if (d.left < 0) return 'broke';
+  const v = input.withDateSelected && d.withDate ? d.withDate : d.noDate;
+  if (v.todayCan < 0) return 'over';
+  if (d.isCheckDay) return 'checkday';
+  return 'normal';
+}
+
+// 記一筆時的即時預覽（SPEC 3.1）：把這筆加進去重算
+// 回傳 { kind: 'ok'|'over'|'broke', value, base, next }；日期不是今天時不用呼叫
+export function previewEntry(daily, input, amount, isDate, withDateSelected) {
+  const extra = { date: input.today, amount, isDate, createdAt: '' };
+  const after = calcDaily({ ...input, entries: [...input.entries, extra] });
+  const pick = (d) => (withDateSelected && d.withDate ? d.withDate : d.noDate);
+  const before = pick(daily);
+  const now = pick(after);
+  if (after.left < 0) return { kind: 'broke', value: -after.left };
+  if (now.todayCan < 0) return { kind: 'over', value: -now.todayCan, base: before.tomorrow, next: now.tomorrow };
+  return { kind: 'ok', value: now.todayCan };
+}
+
+// ───────────── 4.4 圓環 ─────────────
+
+// 圓環各段的比例：已花（灰）→ 還剩（綠）→ 留給約會（粉紅，最多畫到還剩的金額）
+// 可以花 ≤ 0 或還剩 < 0 時整圈紅色
+export function ringParts(canSpend, spent, reserve) {
+  if (canSpend <= 0 || spent > canSpend) return { red: true };
+  const left = canSpend - spent;
+  const pink = Math.min(Math.max(reserve, 0), left);
+  return {
+    red: false,
+    spent: spent / canSpend,
+    green: (left - pink) / canSpend,
+    pink: pink / canSpend,
+  };
+}
+
+// ───────────── 3.7 預支頁 ─────────────
+
+// 跟上次對帳比較（net = 預支 − 存下；正數是預支）
+// 回傳 { text, good }；第一次對帳回傳 null
+export function compareCheck(prevNet, net) {
+  if (prevNet == null) return null;
+  if (net <= 0 && prevNet > 0) return { text: `上次預支 ${formatAmount(prevNet)}`, good: true };
+  if (net > 0 && prevNet <= 0) return { text: prevNet < 0 ? `上次存下 ${formatAmount(-prevNet)}` : '上次沒有預支', good: false };
+  const diff = prevNet - net;   // 正數 = 變好
+  if (diff === 0) return { text: '跟上次一樣', good: true };
+  if (net > 0) return { text: `比上次${diff > 0 ? '少' : '多'} ${formatAmount(Math.abs(diff))}`, good: diff > 0 };
+  return { text: `比上次${diff > 0 ? '多存' : '少存'} ${formatAmount(Math.abs(diff))}`, good: diff > 0 };
+}
+
+// 預支長條圖（有預支時）：過去最多 5 個月的實際結果、沒對帳的月份灰色、之後虛線預計到歸零，總共最多 11 根
+// checks：[{ salaryMonth, net }]（依時間排序，同一個月有兩次時用後面那次）
+export function debtBars(checks, currentMonth, debt, payback) {
+  const byMonth = new Map();
+  for (const c of checks) byMonth.set(c.salaryMonth, c.net);
+  const first = checks.length ? checks.reduce((m, c) => (c.salaryMonth < m ? c.salaryMonth : m), currentMonth) : currentMonth;
+  const bars = [];
+  const startPast = monthDiff(first, currentMonth) > 4 ? addMonths(currentMonth, -4) : first;
+  for (let m = startPast; m <= currentMonth; m = addMonths(m, 1)) {
+    bars.push(byMonth.has(m)
+      ? { month: m, kind: 'actual', value: Math.max(0, byMonth.get(m)) }
+      : { month: m, kind: 'none', value: 0 });
+  }
+  if (debt > 0 && payback > 0) {
+    for (let i = 1; bars.length < 11; i += 1) {
+      const value = Math.max(0, debt - payback * i);
+      bars.push({ month: addMonths(currentMonth, i), kind: 'plan', value });
+      if (value === 0) break;
+    }
+  }
+  return bars;
+}
+
+// 沒有預支時的長條圖：最近最多 7 次對帳，往上是存下、往下是預支
+export function savedBars(checks) {
+  const byMonth = new Map();
+  for (const c of checks) byMonth.set(c.salaryMonth, c.net);
+  return [...byMonth.entries()].slice(-7).map(([month, net]) => ({ month, net }));
+}
+
+// ───────────── 明細 ─────────────
+
+// 依日期分組並算當日小計，日期由新到舊；同一天後記的在前
+export function groupByDay(entries) {
   const sorted = [...entries].sort((a, b) => {
     if (a.date !== b.date) return a.date < b.date ? 1 : -1;
-    const ca = a.createdAt || '';
-    const cb = b.createdAt || '';
-    if (ca !== cb) return ca < cb ? 1 : -1;
-    return 0;
+    return (a.createdAt || '') < (b.createdAt || '') ? 1 : -1;
   });
-
   const groups = [];
-  for (const entry of sorted) {
+  for (const e of sorted) {
     const last = groups[groups.length - 1];
-    if (last && last.date === entry.date) {
-      last.entries.push(entry);
-      last.total += entry.amount;
+    if (last && last.date === e.date) {
+      last.entries.push(e);
+      last.total += e.amount;
     } else {
-      groups.push({ date: entry.date, total: entry.amount, entries: [entry] });
+      groups.push({ date: e.date, total: e.amount, entries: [e] });
     }
   }
   return groups;
 }
 
-// 明細頁可以切換的月份範圍：從「開始使用月份」和「最早一筆記錄的月份」中較早的，到本月
-export function entryMonthRange(entries, startMonth, currentMonth) {
-  let min = startMonth;
-  for (const e of entries) {
-    const m = monthOf(e.date);
-    if (m < min) min = m;
-  }
-  return { min: min < currentMonth ? min : currentMonth, max: currentMonth };
-}
-
-// ───────────── 帳戶餘額（SPEC 3.8） ─────────────
-
-// 某個月的帳戶餘額，沒輸入是 null
-export function monthBalance(data, month) {
-  const m = data.months && data.months[month];
-  return m && m.balance != null ? m.balance : null;
-}
-
-// 跟上個月比較：{ balance, prevBalance, diff }；任一個沒輸入時 diff 是 null
-export function balanceComparison(data, month) {
-  const balance = monthBalance(data, month);
-  const prevBalance = monthBalance(data, addMonths(month, -1));
-  const diff = balance !== null && prevBalance !== null ? balance - prevBalance : null;
-  return { balance, prevBalance, diff };
-}
-
-// 最近 count 個月的餘額（由舊到新，最後一個是 endMonth）：[{ month, balance }]，沒輸入是 null
-export function balanceTrend(data, endMonth, count = 12) {
-  const list = [];
-  for (let i = count - 1; i >= 0; i -= 1) {
-    const month = addMonths(endMonth, -i);
-    list.push({ month, balance: monthBalance(data, month) });
-  }
-  return list;
-}
-
 // ───────────── 提醒 ─────────────
-
-// 26 號後的帳戶餘額提醒：今天是 26 號以後，而且本月還沒輸入餘額
-export function balanceReminderDue(data, today) {
-  const day = Number(today.slice(8, 10));
-  return day >= 26 && monthBalance(data, monthOf(today)) === null;
-}
 
 const BACKUP_REMIND_MS = 30 * 24 * 60 * 60 * 1000;
 
-// 太久沒備份的提醒：超過 30 天沒備份；從來沒備份過的話，有記帳記錄才提醒
-// lastBackupAt 是 ISO 時間字串或 null；nowMs 是現在的毫秒數
-export function backupReminderDue(lastBackupAt, nowMs, hasEntries) {
-  if (!lastBackupAt) return hasEntries;
+// 超過 30 天沒備份；從來沒備份過的話，有記帳或對帳才提醒
+export function backupReminderDue(lastBackupAt, nowMs, hasData) {
+  if (!lastBackupAt) return hasData;
   const last = Date.parse(lastBackupAt);
   if (Number.isNaN(last)) return true;
   return nowMs - last > BACKUP_REMIND_MS;
 }
 
-// ───────────── 月份計算 ─────────────
+// ───────────── 從整份資料推算（畫面用，仍然是純函式） ─────────────
 
-// 固定支出或會員訂閱的各項（依設定的順序；年繳用每月攤提的金額），給圓環圖拆塊用
-// 快照裡的項目沒有 id，用順序當代號
-function monthlyItems(items) {
-  return [...items]
-    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-    .map((item, i) => ({ key: item.id || `#${i}`, name: item.name, amount: fixedItemMonthly(item) }));
+// 已經對過帳的薪水月份
+export function usedSalaryMonths(data) {
+  return data.periods.map((p) => p.salaryMonth);
 }
 
-// 計算某個月，「上月超支」由參數直接給定（SPEC 第 4 節公式）
-export function calcMonthWithCarry(data, month, prevOverspend) {
-  const config = resolveMonthConfig(data, month);
+// 出差狀態：'none'、'active'（出差中）、'returned'（回來了、還沒對帳）
+export function tripStatus(data) {
+  const period = data.periods[data.periods.length - 1];
+  if (!period || !period.paused) return { state: 'none', trip: null };
+  const trip = data.trips[data.trips.length - 1] || null;
+  if (trip && trip.endDate === null) return { state: 'active', trip };
+  return { state: 'returned', trip };
+}
 
-  const extraIncome = config.extraIncome.reduce((sum, item) => sum + item.amount, 0);
-  const totalIncome = config.salary + extraIncome;
-  // 固定支出和會員訂閱：算法一樣（每月全額；年繳每月攤提），都在月初先扣
-  const fixed = fixedTotal(config.fixedExpenses);
-  const fixedItems = monthlyItems(config.fixedExpenses);
-  const subscriptions = fixedTotal(config.subscriptions);
-  const subscriptionItems = monthlyItems(config.subscriptions);
-  const livingBudget = config.dailyLiving * daysInMonth(month);
-  const installments = installmentsTotal(data.installments || [], month);
+// 出差回來可以再用一次的薪水月份（SPEC 3.6）
+export function reuseSalaryMonth(data) {
+  const period = data.periods[data.periods.length - 1];
+  return tripStatus(data).state === 'returned' ? period.salaryMonth : null;
+}
 
-  const flexBudget = totalIncome - fixed - subscriptions - livingBudget - installments - prevOverspend;
+// 這一期的薪水（null = 用預設薪水）
+export function periodSalary(data, period) {
+  return period.salary == null ? data.settings.defaultSalary : period.salary;
+}
 
-  const spent = sumEntries(data.entries || [], data.categories || [], month);
-  const livingOverspend = Math.max(0, spent.living - livingBudget);
-  const categoryTotal = spent.categorySpent.reduce((sum, c) => sum + c.amount, 0);
+// 某一期的計畫：過去的期用結束時存的快照（4.5），目前這一期用現在的計畫
+export function periodPlan(data, index) {
+  const period = data.periods[index];
+  const isCurrent = index === data.periods.length - 1;
+  if (!isCurrent && period.plan) return period.plan;
+  return calcPlan({
+    salary: periodSalary(data, period),
+    extraIncome: period.extraIncome,
+    fixedExpenses: data.fixedExpenses,
+    subscriptions: data.subscriptions,
+    installments: data.installments,
+    familyMeal: data.settings.familyMeal,
+    salaryMonth: period.salaryMonth,
+  });
+}
 
-  const flexRemaining = flexBudget - spent.flex - livingOverspend - categoryTotal;
+// 還沒對過帳時的計畫（計畫頁用）：預設薪水、今天的月份
+export function draftPlan(data, today) {
+  return calcPlan({
+    salary: data.settings.defaultSalary,
+    extraIncome: [],
+    fixedExpenses: data.fixedExpenses,
+    subscriptions: data.subscriptions,
+    installments: data.installments,
+    familyMeal: data.settings.familyMeal,
+    salaryMonth: monthOf(today),
+  });
+}
 
+// 某一期的「可以花」和補回
+export function periodCanSpend(data, index) {
+  const period = data.periods[index];
+  const isCurrent = index === data.periods.length - 1;
+  if (!isCurrent && period.plan) {
+    return { canSpend: period.plan.canSpend, payback: period.plan.payback, periodPool: null, extra: period.plan.extra };
+  }
+  return calcCanSpend({
+    plan: periodPlan(data, index),
+    N: period.check.N,
+    D: period.check.D,
+    debt: period.check.debt,
+    paybackSetting: data.settings.payback,
+  });
+}
+
+// 結束一期時存的計畫快照（4.5）
+export function planSnapshot(data, index) {
+  const plan = periodPlan(data, index);
+  const cs = periodCanSpend(data, index);
   return {
-    month,
-    salary: config.salary,
-    extraIncome,
-    totalIncome,
-    fixed,
-    fixedItems,
-    subscriptions,
-    subscriptionItems,
-    livingBudget,
-    installments,
-    prevOverspend,
-    flexBudget,
-    livingSpent: spent.living,
-    livingOverspend,
-    flexSpent: spent.flex,
-    categorySpent: spent.categorySpent,
-    categoryTotal,
-    flexRemaining,
+    salary: plan.salary,
+    extra: plan.extra,
+    income: plan.income,
+    fixed: plan.fixed,
+    subscriptions: plan.subscriptions,
+    installments: plan.installments,
+    meal: plan.meal,
+    payback: cs.payback,
+    canSpend: cs.canSpend,
   };
 }
 
-// 計算某個月，「上月超支」從開始使用月份一路往後追溯（SPEC 4.1）
-export function calcMonth(data, month) {
-  const start = data.settings.startMonth;
-
-  // 沒有開始使用月份，或這個月就是開始使用月份（或更早）：上月超支 = 0
-  if (!start || month <= start) {
-    return calcMonthWithCarry(data, month, 0);
-  }
-
-  let carry = 0;
-  for (let m = start; m < month; m = addMonths(m, 1)) {
-    const result = calcMonthWithCarry(data, m, carry);
-    carry = Math.max(0, -result.flexRemaining);
-  }
-  return calcMonthWithCarry(data, month, carry);
+// 目前的預支和存下（最近一次對帳的結果）
+export function currentDebt(data) {
+  const period = data.periods[data.periods.length - 1];
+  return period ? period.check.debt : 0;
 }
 
-// ───────────── 今天還能花 ─────────────
-
-// 本月剩餘天數（包含今天），例如 "2026-11-08" → 23
-export function remainingDaysInMonth(today) {
-  const day = Number(today.slice(8, 10));
-  return daysInMonth(monthOf(today)) - day + 1;
+// 某一期起訖日：對帳隔天到下次對帳日
+export function periodRange(period) {
+  return { start: addDays(period.checkDate, 1), end: period.nextCheckDate };
 }
 
-// 今天還能花 = floor(彈性剩餘 ÷ 本月剩餘天數（含今天）)；彈性剩餘 ≤ 0 時為 0
-export function todayAllowance(flexRemaining, today) {
-  if (flexRemaining <= 0) return 0;
-  return Math.floor(flexRemaining / remainingDaysInMonth(today));
+// 這趟出差自己記的合計（出發日到回來日，還沒回來就到今天）
+export function tripTotal(entries, trip, today) {
+  if (!trip) return 0;
+  const end = trip.endDate || today;
+  return entries.filter((e) => e.date >= trip.startDate && e.date <= end).reduce((s, e) => s + e.amount, 0);
 }
 
-// ───────────── 圓環圖 ─────────────
-
-// 依月份計算結果產生圓環圖的分塊（SPEC 4.3）
-// 回傳 { denominator, overspend, fixedGroup, subscriptionGroup, segments }
-//   overspend > 0 時畫面要顯示超支提示
-//   fixedGroup / subscriptionGroup：固定支出、會員訂閱的合計 { amount, percent }，給圖例的小標題用
-//   segments：固定支出、會員訂閱的每一項是獨立一塊（group: 'fixed' / 'subscription'，金額 0 的不列）
-// 總收入 ≤ 0 時回傳 null，代表不畫圖
-export function donutSegments(result) {
-  if (result.totalIncome <= 0) return null;
-
-  const segments = [];
-  for (const item of result.fixedItems) {
-    if (item.amount > 0) {
-      segments.push({ key: `fixed:${item.key}`, label: item.name, amount: item.amount, group: 'fixed' });
-    }
-  }
-  for (const item of result.subscriptionItems) {
-    if (item.amount > 0) {
-      segments.push({ key: `sub:${item.key}`, label: item.name, amount: item.amount, group: 'subscription' });
-    }
-  }
-  segments.push({ key: 'installments', label: '分期', amount: result.installments });
-  if (result.prevOverspend > 0) {
-    segments.push({ key: 'prevOverspend', label: '上月超支', amount: result.prevOverspend });
-  }
-  segments.push({ key: 'living', label: '生活費', amount: Math.max(result.livingBudget, result.livingSpent) });
-  for (const cat of result.categorySpent) {
-    if (cat.amount > 0) {
-      segments.push({ key: `category:${cat.id}`, label: cat.name, amount: cat.amount });
-    }
-  }
-  segments.push({ key: 'flexSpent', label: '彈性已花', amount: result.flexSpent });
-
-  // 超支時不新增區塊，只是不顯示「彈性剩餘」
-  const overspend = Math.max(0, -result.flexRemaining);
-  if (overspend === 0) {
-    segments.push({ key: 'flexRemaining', label: '彈性剩餘', amount: result.flexRemaining });
+// 首頁要顯示的所有東西（SPEC 4.3、3.3、3.5、3.6）
+// withDateSelected：使用者選「有約會」（true）或「沒約會」（false）
+export function homeView(data, today, withDateSelected, nowMs) {
+  const periods = data.periods;
+  const hasData = data.entries.length > 0 || periods.length > 0;
+  const base = { today, backupDue: backupReminderDue(data.settings.lastBackupAt, nowMs, hasData) };
+  if (periods.length === 0) {
+    const plan = draftPlan(data, today);
+    return { ...base, state: 'first', salary: data.settings.defaultSalary, fixed: plan.fixed, planDone: data.settings.defaultSalary > 0 };
   }
 
-  // 分母 = 總收入 + 超支金額 = 各塊加總（實際總花費）
-  const denominator = result.totalIncome + overspend;
-  const toPercent = (amount) => Math.round((amount * 100) / denominator);
-  for (const seg of segments) {
-    seg.percent = toPercent(seg.amount);
-  }
-  const fixedGroup = { amount: result.fixed, percent: toPercent(result.fixed) };
-  const subscriptionGroup = { amount: result.subscriptions, percent: toPercent(result.subscriptions) };
+  const index = periods.length - 1;
+  const period = periods[index];
+  const trip = tripStatus(data);
+  const entries = entriesOfPeriod(data.entries, periods, index);
+  const { canSpend } = periodCanSpend(data, index);
+  const daily = calcDaily({
+    canSpend, today, checkDate: period.checkDate, nextCheckDate: period.nextCheckDate, entries, dateBudget: data.settings.dateBudget,
+  });
+  const withDate = withDateSelected && daily.dateOption;
+  const v = withDate ? daily.withDate : daily.noDate;
+  const state = homeState({ hasPeriod: true, tripState: trip.state, daily, withDateSelected: withDate });
 
-  return { denominator, overspend, fixedGroup, subscriptionGroup, segments };
+  const debt = period.check.debt;
+  const cs = periodCanSpend(data, index);
+  const todayEntries = data.entries.filter((e) => e.date === today && periodIndexOf(e, periods) === index);
+  const dueItems = [...yearlyDue(data.fixedExpenses, period.salaryMonth), ...yearlyDue(data.subscriptions, period.salaryMonth)];
+
+  return {
+    ...base,
+    state,
+    period,
+    index,
+    trip: trip.trip,
+    tripTotal: tripTotal(data.entries, trip.trip, today),
+    canSpend,
+    daily,
+    withDate,
+    v,
+    ring: ringParts(canSpend, daily.spent, withDate ? data.settings.dateBudget : 0),
+    debt,
+    payback: cs.payback,
+    zeroMonth: zeroMonth(period.salaryMonth, debt, cs.payback),
+    todayEntries,
+    dueItems,
+    // 到了預計對帳日（還沒過）提醒；出差中不提醒（SPEC 3.5、3.6）
+    checkReminder: trip.state === 'none' && today === period.nextCheckDate,
+  };
+}
+
+// 預支頁「這期每天可花 X，有約會 Y」：整期平均（可以花 ÷ D）
+export function periodDailyAverage(canSpend, D, dateBudget = 0) {
+  return Math.floor((canSpend - dateBudget) / D);
 }
