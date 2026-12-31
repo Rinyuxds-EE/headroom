@@ -1,191 +1,161 @@
-// 記一筆／編輯記帳（SPEC 3.1，設計圖 2）
-// App 內的數字鍵盤、即時顯示記完後的結果、這筆是約會、這筆是分期
+// 記一筆、編輯記帳（SPEC 3.3，設計圖 2）：App 內的數字鍵盤，上方即時顯示記完後的結果
 
-import {
-  formatAmount, entryDateProblem, addDays, shortDate, calcDaily, previewEntry, periodCanSpend,
-  entriesOfPeriod, tripStatus, periodIndexOf,
-} from '../calc.js';
-import { newId } from '../storage.js';
-import { escapeHtml, toast } from './dom.js';
-import { openInstallmentAdd } from './plan.js';
+import { formatAmount, previewEntry, entryDateProblem, defaultOverTo, activeTrip, periodIndexOf, isValidDate } from '../calc.js';
+import { newId, readLastChoice, writeLastChoice } from '../storage.js';
+import { escapeHtml, dateLabel, chips, toast, blurOnEnter } from './dom.js';
 
 let isOpen = false;
 
-export function openAdd(ctx, entry) {
+// options：{ entry } 編輯；{ itemId, amount } 從首頁的一列帶入
+export function openAdd(ctx, { entry = null, itemId = null, amount = null } = {}) {
   if (isOpen) return;
-  const data = ctx.getData();
-  if (data.periods.length === 0) {
-    toast('做完第一次對帳才開始記帳');
-    return;
-  }
   isOpen = true;
-  const isEdit = !!entry;
-  const firstCheckDate = data.periods[0].checkDate;
-  const form = {
-    amount: isEdit ? String(entry.amount) : '',
-    date: isEdit ? entry.date : ctx.today,
-    note: isEdit ? entry.note : '',
-    isDate: isEdit ? entry.isDate : false,
+  const data = ctx.getData();
+  const last = readLastChoice();
+  const f = entry ? {
+    amount: String(entry.amount), source: entry.source, daily: entry.tag ?? 0, savings: entry.tag ?? 0,
+    item: entry.itemId, overTo: entry.overTo, date: entry.date, note: entry.note,
+  } : {
+    amount: amount ? String(amount) : '', source: itemId ? 'item' : 'daily', daily: last.daily, savings: last.savings,
+    item: itemId || last.item, overTo: null, date: ctx.today, note: '',
   };
+
+  // 目前表單的內容。overTo 沒選過時用預設（每年一次的項目 → 存款，其他 → 日常）
+  const draft = (item) => ({
+    id: entry ? entry.id : 'draft', amount: Number(f.amount || 0), date: f.date, note: f.note.trim(), createdAt: entry ? entry.createdAt : ctx.nowIso(),
+    source: f.source, itemId: f.source === 'item' ? f.item : null, tag: f.source === 'item' ? null : f[f.source],
+    overTo: f.source === 'item' ? (f.overTo || defaultOverTo(item)) : null,
+  });
+  // 這個日期所屬的那一期的項目
+  const itemsAt = () => previewEntry(data, ctx.today, { ...draft(null), source: 'savings' }, entry ? entry.id : null).before.items;
+  const compute = () => {
+    if (entryDateProblem(f.date, ctx.today, data.periods)) return null;
+    const items = itemsAt();
+    if (f.source === 'item' && !items.some((i) => i.id === f.item)) {
+      if (!entry || f.item !== entry.itemId) f.item = items.length ? items[0].id : null;   // 上次用的項目這期沒有了
+    }
+    const item = items.find((i) => i.id === f.item) || null;
+    if (f.source === 'item' && !f.item) return { items, item: null, p: null };
+    return { items, item, p: previewEntry(data, ctx.today, draft(item), entry ? entry.id : null) };
+  };
+
+  function messageHtml(c) {
+    if (!c) return '';
+    if (f.source === 'savings') return '不影響今天能花的錢';
+    if (f.source === 'item') {
+      if (!c.p) return '這一期沒有計畫項目';
+      const name = escapeHtml(c.p.item.name);
+      if (c.p.over > 0) return `<span class="amber">${name}超過 <span class="n">${formatAmount(c.p.over)}</span>，多的從哪裡付？</span>`;
+      if (c.p.item.mode === 'single' && Number(f.amount || 0) > 0) return `${name}記完就算已付，不影響今天`;
+      return `${name}還剩 <span class="n">${formatAmount(c.p.item.remaining)}</span>，不影響今天`;
+    }
+    const v = c.p.after;
+    // 日期不是今天、出差中、等薪水時，不顯示今天的預覽
+    if (f.date !== ctx.today || activeTrip(data) || v.waitingSalary) return `這期日常還剩 <span class="n">${formatAmount(v.dailyLeft)}</span>`;
+    if (v.todayCan >= 0) return `記完後，今天還能花 <span class="n">${formatAmount(v.todayCan)}</span>`;
+    return `<span class="amber">今天超過 <span class="n">${formatAmount(-v.todayCan)}</span>${v.lastDay ? '' : `，明天起每天 <span class="n">${formatAmount(v.tomorrow)}</span>`}</span>`;
+  }
 
   const screen = document.createElement('div');
   screen.className = 'screen';
   screen.setAttribute('role', 'dialog');
-  screen.setAttribute('aria-label', isEdit ? '編輯記帳' : '記一筆');
+  screen.setAttribute('aria-label', entry ? '編輯記帳' : '記一筆');
   document.body.appendChild(screen);
-  document.body.classList.add('sheet-open');
-
+  document.body.classList.add('locked');
   const close = () => {
     isOpen = false;
     screen.remove();
-    if (!document.querySelector('.sheet')) document.body.classList.remove('sheet-open');
+    document.body.classList.remove('locked');
     ctx.refresh();
   };
 
-  // 即時預覽（SPEC 3.1）：日期是今天、不是出差、這期還沒過對帳日時才顯示
-  const previewHtml = () => {
-    const d = ctx.getData();
-    const index = d.periods.length - 1;
-    const period = d.periods[index];
-    if (form.date !== ctx.today || tripStatus(d).state !== 'none' || ctx.today > period.nextCheckDate) return '';
-    if (isEdit && periodIndexOf(entry, d.periods) !== index) return '';
-    const entries = entriesOfPeriod(d.entries, d.periods, index).filter((e) => !isEdit || e.id !== entry.id);
-    const input = {
-      canSpend: periodCanSpend(d, index).canSpend,
-      today: ctx.today,
-      checkDate: period.checkDate,
-      nextCheckDate: period.nextCheckDate,
-      entries,
-      dateBudget: d.settings.dateBudget,
-    };
-    const daily = calcDaily(input);
-    const p = previewEntry(daily, input, Number(form.amount || 0), form.isDate, ctx.dateMode(period.id));
-    if (p.kind === 'broke') {
-      return `<span class="red">這期會超支 <span class="n" style="font-weight:600">${formatAmount(p.value)}</span></span><br>
-        <span class="muted">等於又預支下一期的薪水</span>`;
-    }
-    if (p.kind === 'over') {
-      return `<span class="red">今天會超過 <span class="n" style="font-weight:600">${formatAmount(p.value)}</span></span><br>
-        <span class="muted">${p.base === null || p.next === null ? '這期最後一天'
-          : `明天起每天從 <span class="n">${formatAmount(p.base)}</span> 變成 <span class="n">${formatAmount(p.next)}</span>`}</span>`;
-    }
-    return `<span class="muted">記完後，今天還能花 <span class="n green" style="font-weight:600">${formatAmount(p.value)}</span></span>`;
-  };
+  // 金額改變時只更新上面的數字和訊息
+  function live() {
+    const c = compute();
+    screen.querySelector('.add-amount').textContent = formatAmount(Number(f.amount || 0));
+    screen.querySelector('.add-msg').innerHTML = messageHtml(c);
+    screen.querySelector('#over').innerHTML = c && c.p && c.p.over > 0
+      ? `<div class="grid2" style="margin-top:6px">${chips('overTo', [['daily', '從日常'], ['savings', '從存款']], f.overTo || defaultOverTo(c.item))}</div>` : '';
+    const problem = entryDateProblem(f.date, ctx.today, data.periods);
+    const err = screen.querySelector('.error');
+    err.hidden = !problem;
+    err.textContent = problem || '';
+  }
 
-  const showDateToggle = () => ctx.getData().settings.dateBudget > 0 || form.isDate;
-  const yesterday = addDays(ctx.today, -1);
-  const dateChoice = () => (form.date === ctx.today ? 'today' : form.date === yesterday ? 'yesterday' : 'pick');
-
-  const draw = () => {
-    const choice = dateChoice();
+  function draw() {
+    const c = compute();
+    const scroll = screen.querySelector('.add-body') ? screen.querySelector('.add-body').scrollTop : 0;
+    const options = f.source === 'item' ? (c ? c.items : []).map((i) => [i.id, i.name]) : data.settings.tags.map((t, i) => [i, t]);
+    if (f.source === 'item' && entry && f.item === entry.itemId && !options.some(([id]) => id === f.item)) {
+      const it = data.items.find((i) => i.id === f.item);
+      options.push([f.item, it ? it.name : '原本的項目']);
+    }
     screen.innerHTML = `
-      <div class="add">
-        <div class="top"><h1>${isEdit ? '編輯記帳' : '記一筆'}</h1><button class="link" data-action="cancel">取消</button></div>
-        <div class="amount n" id="add-amount">${formatAmount(Number(form.amount || 0))}</div>
-        <div class="preview" id="add-preview">${previewHtml()}</div>
-        <div class="chips" style="margin-top:16px">
-          <button class="chip" data-action="today" aria-pressed="${choice === 'today'}">今天</button>
-          <button class="chip" data-action="yesterday" aria-pressed="${choice === 'yesterday'}" ${yesterday < firstCheckDate ? 'disabled' : ''}>昨天</button>
-          <label class="chip" style="position:relative;display:flex;align-items:center;justify-content:center" aria-pressed="${choice === 'pick'}">
-            ${choice === 'pick' ? shortDate(form.date) : '選日期'}
-            <input type="date" data-f="date" value="${form.date}" min="${firstCheckDate}" max="${ctx.today}"
-              aria-label="選日期" style="position:absolute;inset:0;opacity:0;width:100%;height:100%;font-size:16px">
-          </label>
+    <div class="add">
+      <div class="top"><h1>${entry ? '編輯記帳' : '記一筆'}</h1><button class="link" data-action="cancel">取消</button></div>
+      <div class="add-body">
+        <div class="add-amount n"></div>
+        <div class="add-msg"></div>
+        <div id="over"></div>
+        <div class="sub" style="margin-top:10px">從哪裡付</div>
+        <div class="grid3" style="margin-top:6px">${chips('source', [['daily', '日常'], ['item', '計畫'], ['savings', '存款']], f.source)}</div>
+        <div class="grid3" style="gap:6px;margin-top:10px">${chips('second', options, f.source === 'item' ? f.item : f[f.source], 'flat')}</div>
+        <div class="add-line">
+          <span class="date">${f.date === ctx.today ? '今天' : dateLabel(f.date)} ⌄<input type="date" data-f="date" value="${f.date}" min="${data.periods[0].startDate}" max="${ctx.today}" aria-label="日期"></span>
+          <label class="note">備註<input type="text" data-f="note" value="${escapeHtml(f.note)}" placeholder="可以不填" maxlength="60" autocomplete="off"></label>
         </div>
-        <p class="field-error" id="add-date-err" hidden></p>
-        <label class="note-row"><span class="muted">備註</span>
-          <input type="text" data-f="note" value="${escapeHtml(form.note)}" placeholder="可以不填" autocomplete="off"></label>
-        ${isEdit ? '' : '<button class="opt" data-action="installment"><span>這筆是分期</span><span class="muted">填期數 ›</span></button>'}
-        ${showDateToggle() ? `<button class="opt" data-action="toggle-date" aria-pressed="${form.isDate}"><span>這筆是約會</span>
-          <span class="switch pink ${form.isDate ? 'on' : ''}" aria-hidden="true"></span></button>` : ''}
-        <div class="keypad">
-          ${['1', '2', '3', '4', '5', '6', '7', '8', '9', '清除', '0', '⌫'].map((k) => `<button class="n" data-key="${k}" aria-label="${k === '⌫' ? '刪除一位' : k}">${k}</button>`).join('')}
-        </div>
-        <button class="btn btn-primary" data-action="save" style="margin-top:12px">儲存</button>
-        ${isEdit ? '<button class="btn btn-danger" data-action="delete" style="margin-top:12px">刪除這筆</button>' : ''}
-      </div>`;
-    checkDate();
-  };
-
-  const updateLive = () => {
-    screen.querySelector('#add-amount').textContent = formatAmount(Number(form.amount || 0));
-    screen.querySelector('#add-preview').innerHTML = previewHtml();
-  };
-
-  // 日期不符合規則時，在日期下方顯示原因
-  function checkDate() {
-    const problem = entryDateProblem(form.date, ctx.today, firstCheckDate);
-    const err = screen.querySelector('#add-date-err');
-    if (err) {
-      err.textContent = problem || '';
-      err.hidden = !problem;
-    }
-    return !problem;
+        <p class="error" hidden></p>
+        ${entry ? '<button class="link red center" data-action="delete">刪除這一筆</button>' : ''}
+      </div>
+      <div class="keypad">${['1', '2', '3', '4', '5', '6', '7', '8', '9', '清除', '0', '⌫'].map((k) => `<button class="n" data-key="${k}" ${k === '⌫' ? 'aria-label="刪除一位"' : ''}>${k}</button>`).join('')}</div>
+      <button class="btn primary" data-action="save">儲存</button>
+    </div>`;
+    screen.querySelector('.add-body').scrollTop = scroll;
+    live();
   }
 
   screen.addEventListener('click', (e) => {
-    const key = e.target.closest('[data-key]');
-    if (key) {
-      const k = key.dataset.key;
-      if (k === '清除') form.amount = '';
-      else if (k === '⌫') form.amount = form.amount.slice(0, -1);
-      else if (form.amount.length < 7) form.amount = (form.amount + k).replace(/^0+/, '');
-      updateLive();
-      return;
-    }
-    const btn = e.target.closest('[data-action]');
+    const btn = e.target.closest('button');
     if (!btn) return;
-    switch (btn.dataset.action) {
-      case 'cancel': close(); break;
-      case 'today': form.date = ctx.today; draw(); break;
-      case 'yesterday': form.date = yesterday; draw(); break;
-      case 'toggle-date': form.isDate = !form.isDate; draw(); break;
-      case 'installment':
-        openInstallmentAdd(ctx, form.amount, (saved) => {
-          // 存成分期後，不會另外產生一筆記帳
-          if (saved) close();
-        });
-        break;
-      case 'save': save(); break;
-      case 'delete':
-        if (!confirm('刪除這筆記帳？')) return;
-        ctx.commit((d) => { d.entries = d.entries.filter((x) => x.id !== entry.id); });
-        toast('已刪除');
-        close();
-        break;
-      default: break;
-    }
-  });
-  screen.addEventListener('change', (e) => {
-    if (e.target.dataset.f === 'date' && e.target.value) {
-      form.date = e.target.value;
+    const { key, pick, v, action } = btn.dataset;
+    if (key) {
+      if (key === '清除') f.amount = '';
+      else if (key === '⌫') f.amount = f.amount.slice(0, -1);
+      else f.amount = (f.amount + key).replace(/^0+/, '').slice(0, 7);
+      live();
+    } else if (pick === 'overTo') { f.overTo = v; live(); } else if (pick === 'source') { f.source = v; draw(); } else if (pick === 'second') {
+      if (f.source === 'item') { if (f.item !== v) f.overTo = null; f.item = v; } else f[f.source] = Number(v);
       draw();
-    }
+    } else if (action === 'cancel') close();
+    else if (action === 'delete') {
+      if (!confirm('刪除這一筆記帳？')) return;
+      ctx.commit((d) => { d.entries = d.entries.filter((x) => x.id !== entry.id); });
+      close();
+      toast('已刪除');
+    } else if (action === 'save') save();
   });
-  screen.addEventListener('input', (e) => {
-    if (e.target.dataset.f === 'note') form.note = e.target.value;
+  screen.addEventListener('input', (e) => { if (e.target.dataset.f === 'note') f.note = e.target.value; });
+  screen.addEventListener('change', (e) => {
+    if (e.target.dataset.f !== 'date' || !isValidDate(e.target.value)) return;
+    f.date = e.target.value;
+    draw();
   });
-  screen.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && e.target.matches('input')) e.target.blur();
-    if (e.key === 'Escape') close();
-  });
+  blurOnEnter(screen);
 
   function save() {
-    const amount = Number(form.amount || 0);
-    if (amount < 1) { toast('金額至少 1 元', 'error'); return; }
-    if (!checkDate()) return;
-    const fields = { date: form.date, amount, isDate: form.isDate, note: form.note.trim() };
-    if (isEdit) {
-      ctx.commit((d) => {
-        const target = d.entries.find((x) => x.id === entry.id);
-        if (target) Object.assign(target, fields);
-      });
-      toast('已更新');
-    } else {
-      ctx.commit((d) => { d.entries.push({ id: newId(), ...fields, createdAt: ctx.nowIso() }); });
-      toast('已記一筆');
+    const c = compute();
+    if (!c) { live(); screen.querySelector('.error').scrollIntoView({ block: 'nearest' }); return; }
+    if (!Number(f.amount)) { toast('請輸入金額，至少 1 元', 'error'); return; }
+    if (!c.p) { toast('這一期沒有計畫項目，請改選日常或存款', 'error'); return; }
+    const saved = draft(c.item);
+    if (entry) ctx.commit(() => { Object.assign(entry, saved); });
+    else {
+      ctx.commit((d) => { d.entries.push({ ...saved, id: newId() }); });
+      writeLastChoice({ daily: f.daily, savings: f.savings, item: f.item });
     }
     close();
+    const index = periodIndexOf(f.date, data.periods);
+    toast(index < data.periods.length - 1 ? '已存到過去的那一期' : '已儲存');
   }
 
   draw();

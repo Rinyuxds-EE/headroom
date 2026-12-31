@@ -1,478 +1,338 @@
-// 計畫頁（SPEC 3.2）：每一列都可以點開修改，輸入完自動儲存，立刻影響本期
+// 計畫頁和編輯面板（SPEC 3.2，設計圖 4、5）
 
 import {
-  formatAmount, parseAmount, itemsTotal, yearlyMonthly, installmentIndex, installmentAmount,
-  isInstallmentFinished, periodPlan, periodCanSpend, draftPlan, currentDebt, tripStatus, zeroMonth,
-  monthOf, addMonths,
+  currentView, isInstallmentFinished, installmentAmount, monthOf, addMonths, hasEntriesIn, itemBase, releaseAmount,
+  activeTrip, addDays, shortDate, parseAmount, formatAmount, isValidDate,
 } from '../calc.js';
 import { newId } from '../storage.js';
-import { escapeHtml, toast, openSheet, amountInputHtml } from './dom.js';
-import { openTripSheet } from './trip.js';
+import { escapeHtml, money, dateLabel, dateBox, chips, amountInput, digits, openSheet, toast } from './dom.js';
+import { openTrip } from './trip.js';
 
-// ───────────── 共用 ─────────────
+const MODE = { single: '一次付清', multi: '分次用', rest: '期末付剩下的' };
+const open = { sub: false, inst: false };   // 訂閱、分期有沒有展開
 
-// 讀金額；不合法時恢復原值並提示，回傳 null
-export function readAmount(input, current) {
-  const n = parseAmount(input.value);
-  if (n === null) {
-    input.value = current === null || current === undefined ? '' : String(current);
-    toast('請輸入 0 以上的整數', 'error');
-    return null;
-  }
-  input.value = String(n);
-  return n;
-}
-
-function readName(input, current) {
-  const name = input.value.trim();
-  if (!name) {
-    input.value = current;
-    toast('名稱不能是空白', 'error');
-    return null;
-  }
-  return name;
-}
-
-// 目前這一期的薪水月份（還沒對帳時用今天的月份）
-function currentSalaryMonth(data, today) {
-  const p = data.periods[data.periods.length - 1];
-  return p ? p.salaryMonth : monthOf(today);
-}
-
-// 計畫頁要顯示的數字
-function planNumbers(data, today) {
-  const index = data.periods.length - 1;
-  if (index < 0) {
-    const plan = draftPlan(data, today);
-    return { plan, canSpend: plan.pool, payback: 0, debt: 0, salaryMonth: monthOf(today) };
-  }
-  const plan = periodPlan(data, index);
-  const cs = periodCanSpend(data, index);
-  return { plan, canSpend: cs.canSpend, payback: cs.payback, debt: currentDebt(data), salaryMonth: data.periods[index].salaryMonth };
-}
-
-function installmentSummary(data, salaryMonth) {
-  const active = data.installments.filter((inst) => !isInstallmentFinished(inst, salaryMonth));
-  if (active.length === 0) return '沒有分期';
-  if (active.length === 1) {
-    const k = installmentIndex(active[0], salaryMonth);
-    return k ? `1 項，第 ${k} 期，共 ${active[0].periods} 期` : `1 項，${Number(active[0].firstMonth.slice(5))} 月開始`;
-  }
-  return `${active.length} 項`;
-}
-
-// ───────────── 頁面 ─────────────
-
-export function renderPlan(root, ctx) {
-  const el = document.createElement('div');
-  root.replaceChildren(el);
+export function renderPlan(el, ctx) {
   const draw = () => { el.innerHTML = pageHtml(ctx); };
-
   el.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
-    const after = draw;
-    switch (btn.dataset.action) {
-      case 'settings': ctx.go('settings'); break;
-      case 'income': openIncomeSheet(ctx, after); break;
-      case 'fixed': openItemsSheet(ctx, 'fixedExpenses', after); break;
-      case 'subs': openItemsSheet(ctx, 'subscriptions', after); break;
-      case 'inst': openInstallmentsSheet(ctx, after); break;
-      case 'meal': openSingleAmountSheet(ctx, 'familyMeal', after); break;
-      case 'date': openSingleAmountSheet(ctx, 'dateBudget', after); break;
-      case 'payback': ctx.go('debt'); break;
-      case 'trip': openTripSheet(ctx, after); break;
-      default: break;
-    }
+    const { action, id } = btn.dataset;
+    if (action === 'settings') ctx.go('settings');
+    else if (action === 'salary') openSalary(ctx, draw);
+    else if (action === 'payday') openPayDate(ctx, draw);
+    else if (action === 'item') openItem(ctx, id, 'plan', draw);
+    else if (action === 'add') openItem(ctx, null, btn.dataset.group, draw);
+    else if (action === 'toggle') { open[btn.dataset.key] = !open[btn.dataset.key]; draw(); }
+    else if (action === 'inst') openInstallment(ctx, id || null, draw);
+    else if (action === 'trip') openTrip(ctx, draw);
   });
   draw();
 }
 
+// 項目名稱下面的小字
+function itemNote(it, period, data) {
+  const parts = [];
+  if (it.cycle === 'yearly') parts.push(`每年 ${it.dueMonth} 月繳 ${formatAmount(it.amount)}`);
+  if (it.cycle === 'once') parts.push('只有這期');
+  if (it.mode !== 'single') parts.push(MODE[it.mode]);
+  if (period && it.id in period.overrides) parts.push('這期改過');
+  if (it.cut > 0) parts.push(`對帳時少留 ${formatAmount(it.cut)}`);
+  const raw = data.items.find((x) => x.id === it.id);
+  if (raw && raw.endedAfterPeriodId) parts.push('下期起不再出現');
+  return parts.join('，');
+}
+
 function pageHtml(ctx) {
   const data = ctx.getData();
-  const { plan, canSpend, payback, debt, salaryMonth } = planNumbers(data, ctx.today);
-  const trip = tripStatus(data).state;
-  const zm = zeroMonth(salaryMonth, debt, payback);
-  const subNames = data.fixedExpenses.slice().sort((a, b) => a.order - b.order).map((f) => f.name).join('、');
-  const hasYearlySub = data.subscriptions.some((s) => s.cycle === 'yearly');
-
-  const segments = [
-    [plan.fixed, 'var(--c-fixed)'], [plan.subscriptions, 'var(--c-sub)'], [plan.installments, 'var(--c-inst)'],
-    [plan.meal, 'var(--c-meal)'], [payback, 'var(--amber)'], [Math.max(0, canSpend), 'var(--green)'],
-  ].filter(([v]) => v > 0);
-
-  const row = (action, color, name, sub, amount, gray = false) => `
-    <button class="row-btn tall" data-action="${action}">
-      <span class="swatch" style="background:${color}"></span>
-      <span class="grow">${escapeHtml(name)}<span class="sub">${escapeHtml(sub)}</span></span>
-      <span class="n" style="color:${gray ? 'var(--text-secondary)' : 'var(--text)'}">${gray ? '' : (amount > 0 ? '−' : '')}${formatAmount(amount)} ›</span>
-    </button>`;
-
+  const v = currentView(data, ctx.today);
+  const p = v.period;
+  const month = monthOf(p ? p.startDate : ctx.today);
+  const row = (it, child) => {
+    const note = itemNote(it, p, data);
+    return `<button class="row tall ${child ? 'child' : ''}" data-action="item" data-id="${it.id}"><span>${escapeHtml(it.name)}${note ? `<span class="under">${escapeHtml(note)}</span>` : ''}</span><span class="n">${formatAmount(it.reserved)} ›</span></button>`;
+  };
+  const plan = v.items.filter((i) => i.group === 'plan');
+  const subs = v.items.filter((i) => i.group === 'sub');
+  const insts = data.installments.filter((i) => !isInstallmentFinished(i, month));
+  const group = (key, name, count, note, total, children, add) => `
+    <button class="row tall" data-action="toggle" data-key="${key}" aria-expanded="${open[key]}"><span>${name}<span class="under">${count} 項${count ? note : ''}</span></span><span class="n">${formatAmount(total)} ${open[key] ? '⌃' : '⌄'}</span></button>
+    ${open[key] ? `${children}<button class="row child green" data-action="${add}" data-group="sub">＋ 新增${name}</button>` : ''}`;
   return `
   <div class="page">
-    <div class="top"><h1>這一期的計畫</h1><button class="link" data-action="settings">備份與設定</button></div>
-    <div style="margin-top:16px">
-      <div class="label">先留下該付的，剩下可以花</div>
-      <div class="n ${canSpend < 0 ? 'red' : 'green'}" style="font-size:40px;line-height:1.2;font-weight:600">${formatAmount(canSpend)}</div>
-      <div class="alloc" role="img" aria-label="收入 ${formatAmount(plan.income)} 的分配">
-        ${segments.map(([v, c]) => `<div style="flex:${v} 1 0;background:${c}"></div>`).join('')}
-      </div>
-      ${data.periods.length === 0 ? '<p class="hint" style="margin-top:8px">還沒做第一次對帳，先用預設薪水估算。</p>' : ''}
+    <div class="top"><h1>計畫</h1><button class="link" data-action="settings">備份與設定</button></div>
+    <div class="grid2" style="margin-top:8px">
+      <button class="card" data-action="salary" style="padding:10px 14px;color:inherit;text-align:left"><span class="sub">${p ? '這期薪水' : '平常的薪水'}</span><br><span class="n strong" style="font-size:20px">${formatAmount(v.salary)}</span></button>
+      ${p ? `<button class="card" data-action="payday" style="padding:10px 14px;color:inherit;text-align:left"><span class="sub">下次領薪</span><br><span class="n strong" style="font-size:20px">${dateLabel(p.nextPayDate)}</span></button>`
+        : '<div class="card" style="padding:10px 14px"><span class="sub">還沒開始第一期</span><br><span class="hint">填好後，到首頁按「薪水進來」</span></div>'}
     </div>
-    <div style="margin-top:16px">
-      <button class="row-btn" data-action="income"><span>收入</span><span class="n">${formatAmount(plan.income)} ›</span></button>
-      ${row('fixed', 'var(--c-fixed)', '固定支出', subNames || '沒有項目', plan.fixed)}
-      ${row('subs', 'var(--c-sub)', '會員訂閱', data.subscriptions.length ? `${data.subscriptions.length} 項${hasYearlySub ? '，年繳按月攤' : ''}` : '沒有訂閱', plan.subscriptions)}
-      ${row('inst', 'var(--c-inst)', '分期', installmentSummary(data, salaryMonth), plan.installments)}
-      ${row('meal', 'var(--c-meal)', '家裡餐費', '先留一筆，照 Google Sheet 結清', plan.meal)}
-      ${debt > 0 ? row('payback', 'var(--amber)', '補回預支', zm ? `預計 ${Number(zm.slice(5))} 月歸零` : '', payback) : ''}
-      ${row('date', 'var(--pink)', '約會', data.settings.dateBudget > 0 ? '有約會才用，先不扣' : '設 0 就不使用約會功能', data.settings.dateBudget, true)}
+    <div class="list-head"><span>每期先留起來</span>${money(v.reservedTotal)}</div>
+    <div class="list">
+      ${plan.map((i) => row(i)).join('')}
+      ${group('inst', '分期', insts.length, '，自動算已付', v.installmentsTotal, insts.map((i) => {
+        const k = v.installments.find((x) => x.id === i.id);
+        return `<button class="row tall child" data-action="inst" data-id="${i.id}"><span>${escapeHtml(i.name)}<span class="under">${k ? `第 ${k.k} 期，共 ${i.periods} 期` : `${i.firstMonth} 開始，共 ${i.periods} 期`}</span></span><span class="n">${formatAmount(installmentAmount(i, month))} ›</span></button>`;
+      }).join(''), 'inst')}
+      ${group('sub', '訂閱', subs.length, '', subs.reduce((s, i) => s + i.reserved, 0), subs.map((i) => row(i, true)).join(''), 'add')}
     </div>
-    <button class="row-btn" data-action="trip" style="border-bottom:0;min-height:64px">
-      <span>出差中<span class="sub">不算可花的錢，只留記帳</span></span>
-      <span class="switch ${trip !== 'none' ? 'on' : ''}" aria-hidden="true"></span>
-    </button>
+    <button class="link green" data-action="add" data-group="plan" style="font-size:16px">＋ 新增項目</button>
+    ${v.cutDaily > 0 ? `<div class="row dim" style="border-top:1px solid var(--border)"><span>對帳時從日常少留</span>${money(v.cutDaily)}</div>` : ''}
+    <div class="row" style="border-top:1px solid var(--border);border-bottom:0"><span>剩下的是日常</span>${money(v.daily, `strong ${v.daily < 0 ? 'red' : 'green'}`)}</div>
+    ${v.daily < 0 ? '<p class="hint" style="margin-top:0">先留的錢比薪水多，不夠的會用到存款。</p>' : ''}
+    <button class="row" data-action="trip" role="switch" aria-checked="${!!activeTrip(data)}" style="border-bottom:0"><span>出差中 <span class="sub">暫停每天的額度</span></span><span class="switch ${activeTrip(data) ? 'on' : ''}"></span></button>
   </div>`;
 }
 
-// ───────────── 收入 ─────────────
+// ───────────── 這期薪水、下次領薪日 ─────────────
 
-function openIncomeSheet(ctx, after) {
-  const data = () => ctx.getData();
-  const period = () => data().periods[data().periods.length - 1] || null;
+function openSalary(ctx, after) {
+  const data = ctx.getData();
+  const p = data.periods[data.periods.length - 1];
+  const f = { salary: String((p ? p.salary : data.settings.usualSalary) || ''), extraTo: p ? p.extraTo : 'savings' };
+  const extra = () => (p && p.usualSalary ? (parseAmount(f.salary) || 0) - p.usualSalary : 0);
+  const extraHtml = () => (extra() > 0 ? `<div class="field"><span>比平常多 ${money(extra())}，放哪裡？</span><div class="grid2">${chips('extraTo', [['savings', '存款'], ['daily', '日常']], f.extraTo)}</div></div>` : '');
   openSheet({
-    title: '收入',
-    html: () => {
-      const d = data();
-      const p = period();
-      return `
-        <label class="field"><span class="field-label">預設薪水</span>
-          ${amountInputHtml('data-field="defaultSalary"', d.settings.defaultSalary)}</label>
-        ${p ? `
-          <label class="field"><span class="field-label">這一期的薪水<small>${Number(p.salaryMonth.slice(5))} 月薪水，留空 = 預設</small></span>
-            ${amountInputHtml('data-field="periodSalary"', p.salary, `預設 ${formatAmount(d.settings.defaultSalary)}`)}</label>
-          <div class="field"><span class="field-label">這一期的額外收入</span>
-            ${p.extraIncome.length === 0 ? '<p class="hint">沒有額外收入。</p>' : ''}
-            ${p.extraIncome.map((x) => `
-              <div class="item">
-                <div class="grid2">
-                  <input class="input small" type="text" data-field="extraName" data-id="${escapeHtml(x.id)}" value="${escapeHtml(x.name)}" aria-label="名稱">
-                  <input class="input small n" type="text" inputmode="numeric" pattern="[0-9]*" data-field="extraAmount" data-id="${escapeHtml(x.id)}" value="${x.amount}" aria-label="金額">
-                </div>
-                <div class="actions"><button class="btn btn-small btn-danger" data-action="deleteExtra" data-id="${escapeHtml(x.id)}">刪除</button></div>
-              </div>`).join('')}
-            <button class="btn btn-small" data-action="addExtra" style="width:100%;margin-top:8px">＋ 新增額外收入</button>
-            <p class="hint">額外收入整筆加進這一期可以花的錢（不按天數打折），不會改變已經存好的預支。</p>
-          </div>` : '<p class="hint" style="margin-top:16px">做完第一次對帳後，可以設定這一期的薪水和額外收入。</p>'}`;
-    },
-    onChange: (input, sheet) => {
-      const d = data();
-      const p = period();
-      const field = input.dataset.field;
-      if (field === 'defaultSalary') {
-        const n = readAmount(input, d.settings.defaultSalary);
-        if (n === null) return;
-        ctx.commit((x) => { x.settings.defaultSalary = n; });
-      } else if (field === 'periodSalary' && p) {
-        if (input.value.trim() === '') {
-          ctx.commit(() => { p.salary = null; });
-        } else {
-          const n = readAmount(input, p.salary);
-          if (n === null) return;
-          ctx.commit(() => { p.salary = n; });
-        }
-      } else if ((field === 'extraName' || field === 'extraAmount') && p) {
-        const item = p.extraIncome.find((x) => x.id === input.dataset.id);
-        if (!item) return;
-        if (field === 'extraName') {
-          const name = readName(input, item.name);
-          if (name === null) return;
-          ctx.commit(() => { item.name = name; });
-        } else {
-          const n = readAmount(input, item.amount);
-          if (n === null) return;
-          ctx.commit(() => { item.amount = n; });
-        }
-      }
-      sheet.rerender();
-      after();
-    },
-    onClick: (btn, sheet) => {
-      const p = period();
-      if (!p) return;
-      if (btn.dataset.action === 'addExtra') {
-        ctx.commit(() => { p.extraIncome.push({ id: newId(), name: '額外收入', amount: 0 }); });
-      } else if (btn.dataset.action === 'deleteExtra') {
-        const item = p.extraIncome.find((x) => x.id === btn.dataset.id);
-        if (!item || !confirm(`刪除額外收入「${item.name}」？`)) return;
-        ctx.commit(() => { p.extraIncome = p.extraIncome.filter((x) => x.id !== item.id); });
-      }
-      sheet.rerender();
-      after();
-    },
-    onClose: after,
-  });
-}
-
-// ───────────── 固定支出、會員訂閱 ─────────────
-
-const LIST_TITLE = { fixedExpenses: '固定支出', subscriptions: '會員訂閱' };
-
-function openItemsSheet(ctx, list, after) {
-  const items = () => ctx.getData()[list];
-  openSheet({
-    title: LIST_TITLE[list],
-    html: () => {
-      const sorted = items().slice().sort((a, b) => a.order - b.order);
-      return `
-        ${sorted.length === 0 ? '<p class="hint">還沒有項目。</p>' : ''}
-        ${sorted.map((item, i) => `
-          <div class="item">
-            <div class="grid2">
-              <input class="input small" type="text" data-field="itemName" data-id="${escapeHtml(item.id)}" value="${escapeHtml(item.name)}" aria-label="名稱">
-              <input class="input small n" type="text" inputmode="numeric" pattern="[0-9]*" data-field="itemAmount" data-id="${escapeHtml(item.id)}" value="${item.amount}" aria-label="金額">
-            </div>
-            <div class="grid2">
-              <select class="input small" data-field="itemCycle" data-id="${escapeHtml(item.id)}" aria-label="週期">
-                <option value="monthly" ${item.cycle === 'monthly' ? 'selected' : ''}>每月</option>
-                <option value="yearly" ${item.cycle === 'yearly' ? 'selected' : ''}>每年</option>
-              </select>
-              ${item.cycle === 'yearly' ? `
-                <select class="input small" data-field="itemDue" data-id="${escapeHtml(item.id)}" aria-label="繳費月份">
-                  ${Array.from({ length: 12 }, (_, k) => k + 1).map((m) => `<option value="${m}" ${item.dueMonth === m ? 'selected' : ''}>${m} 月繳</option>`).join('')}
-                </select>` : '<span></span>'}
-            </div>
-            ${item.cycle === 'yearly' ? `<p class="hint">每期扣 ${formatAmount(yearlyMonthly(item.amount))}（全額 ${formatAmount(item.amount)}，按月攤提）</p>` : ''}
-            <div class="actions">
-              <button class="btn btn-small icon-btn" data-action="moveItem" data-dir="-1" data-id="${escapeHtml(item.id)}" aria-label="上移" ${i === 0 ? 'disabled' : ''}>↑</button>
-              <button class="btn btn-small icon-btn" data-action="moveItem" data-dir="1" data-id="${escapeHtml(item.id)}" aria-label="下移" ${i === sorted.length - 1 ? 'disabled' : ''}>↓</button>
-              <button class="btn btn-small btn-danger" data-action="deleteItem" data-id="${escapeHtml(item.id)}">刪除</button>
-            </div>
-          </div>`).join('')}
-        <button class="btn btn-small" data-action="addItem" style="width:100%;margin-top:8px">＋ 新增${LIST_TITLE[list]}</button>
-        <p class="hint">每期合計 <span class="n">${formatAmount(itemsTotal(items()))}</span></p>`;
-    },
-    onChange: (input, sheet) => {
-      const item = items().find((x) => x.id === input.dataset.id);
-      if (!item) return;
-      const field = input.dataset.field;
-      if (field === 'itemName') {
-        const name = readName(input, item.name);
-        if (name === null) return;
-        ctx.commit(() => { item.name = name; });
-      } else if (field === 'itemAmount') {
-        const n = readAmount(input, item.amount);
-        if (n === null) return;
-        ctx.commit(() => { item.amount = n; });
-      } else if (field === 'itemCycle') {
-        const cycle = input.value === 'yearly' ? 'yearly' : 'monthly';
-        ctx.commit(() => { item.cycle = cycle; item.dueMonth = cycle === 'yearly' ? (item.dueMonth || 1) : null; });
-      } else if (field === 'itemDue') {
-        const due = Number(input.value);
-        ctx.commit(() => { item.dueMonth = due; });
-      }
-      sheet.rerender();
-      after();
-    },
-    onClick: (btn, sheet) => {
-      const action = btn.dataset.action;
-      if (action === 'addItem') {
-        const maxOrder = items().reduce((m, f) => Math.max(m, f.order), -1);
-        const id = newId();
-        ctx.commit((d) => { d[list].push({ id, name: list === 'subscriptions' ? '新訂閱' : '新項目', amount: 0, cycle: 'monthly', dueMonth: null, order: maxOrder + 1 }); });
-        sheet.rerender();
-        const input = sheet.el.querySelector(`[data-field="itemName"][data-id="${CSS.escape(id)}"]`);
-        if (input) { input.focus(); input.select(); }
-      } else if (action === 'moveItem') {
-        const sorted = items().slice().sort((a, b) => a.order - b.order);
-        const i = sorted.findIndex((x) => x.id === btn.dataset.id);
-        const j = i + Number(btn.dataset.dir);
-        if (i < 0 || j < 0 || j >= sorted.length) return;
-        [sorted[i], sorted[j]] = [sorted[j], sorted[i]];
-        ctx.commit(() => { sorted.forEach((f, k) => { f.order = k; }); });
-        sheet.rerender();
-      } else if (action === 'deleteItem') {
-        const item = items().find((x) => x.id === btn.dataset.id);
-        if (!item || !confirm(`刪除${LIST_TITLE[list]}「${item.name}」？`)) return;
-        ctx.commit((d) => { d[list] = d[list].filter((x) => x.id !== item.id); });
-        sheet.rerender();
-      }
-      after();
-    },
-    onClose: after,
-  });
-}
-
-// ───────────── 家裡餐費、約會 ─────────────
-
-const SINGLE = {
-  familyMeal: { title: '家裡餐費', hint: '每期先留多少，用來跟姐姐結清（照家庭 Google Sheet）。' },
-  dateBudget: { title: '約會', hint: '有約會時預計花多少。平常不扣，首頁可以選「有約會」先保留。設 0 就不使用約會功能。' },
-};
-
-function openSingleAmountSheet(ctx, key, after) {
-  openSheet({
-    title: SINGLE[key].title,
+    title: p ? '這期薪水' : '平常的薪水',
     html: () => `
-      <label class="field"><span class="field-label">金額</span>${amountInputHtml(`data-field="${key}"`, ctx.getData().settings[key])}</label>
-      <p class="hint">${SINGLE[key].hint}</p>`,
-    onChange: (input, sheet) => {
-      const n = readAmount(input, ctx.getData().settings[key]);
-      if (n === null) return;
-      ctx.commit((d) => { d.settings[key] = n; });
-      sheet.rerender();
+      <label class="field"><span>${p ? '實際入帳' : '每次大約多少'}</span>${amountInput('salary', f.salary)}</label>
+      <div id="extra">${extraHtml()}</div>
+      <p class="hint">${p ? '只改這一期。平常的薪水在「備份與設定」改。' : '之後按「薪水進來」時會先帶入這個數字。'}</p>
+      <button class="btn primary" data-action="save" style="margin-top:20px">儲存</button>`,
+    onInput: (input, sheet) => { f.salary = input.value = digits(input.value); sheet.el.querySelector('#extra').innerHTML = extraHtml(); },
+    onClick: (btn, sheet) => {
+      if (btn.dataset.pick) { f.extraTo = btn.dataset.v; sheet.draw(); return; }
+      const n = parseAmount(f.salary);
+      if (n === null) { toast('請填薪水金額', 'error'); return; }
+      ctx.commit((d) => { if (p) Object.assign(p, { salary: n, extraTo: f.extraTo }); else d.settings.usualSalary = n; });
+      sheet.close();
       after();
     },
-    onClose: after,
   });
 }
 
-// ───────────── 分期（SPEC 3.4） ─────────────
-
-function openInstallmentsSheet(ctx, after) {
-  const month = () => currentSalaryMonth(ctx.getData(), ctx.today);
+function openPayDate(ctx, after) {
+  const data = ctx.getData();
+  const p = data.periods[data.periods.length - 1];
+  let date = p.nextPayDate;
+  const min = addDays(p.startDate, 1);
   openSheet({
-    title: '分期',
-    html: () => {
-      const active = ctx.getData().installments.filter((inst) => !isInstallmentFinished(inst, month()));
-      return `
-        ${active.length === 0 ? '<p class="hint">沒有還沒繳完的分期。</p>' : ''}
-        ${active.map((inst) => {
-          const k = installmentIndex(inst, month());
-          return `
-            <button class="row-btn" data-action="editInst" data-id="${escapeHtml(inst.id)}">
-              <span class="grow">${escapeHtml(inst.name)}<span class="sub">${k ? `第 ${k} 期，共 ${inst.periods} 期` : `${inst.firstMonth} 開始，共 ${inst.periods} 期`}</span></span>
-              <span class="n">${formatAmount(k ? installmentAmount(inst, month()) : inst.amountPerPeriod)} ›</span>
-            </button>`;
-        }).join('')}
-        <button class="btn btn-small" data-action="addInst" style="width:100%;margin-top:12px">＋ 新增分期</button>`;
-    },
-    onClick: (btn, sheet) => {
-      if (btn.dataset.action === 'addInst') {
-        openInstallmentAdd(ctx, null, () => { sheet.rerender(); after(); });
-      } else if (btn.dataset.action === 'editInst') {
-        openInstallmentEdit(ctx, btn.dataset.id, () => { sheet.rerender(); after(); });
-      }
-    },
-    onClose: after,
-  });
-}
-
-// 新增分期（計畫頁和「記一筆 → 這筆是分期」共用）。total：帶入的總額
-export function openInstallmentAdd(ctx, total, onSaved) {
-  const form = {
-    total: total || '',
-    periods: '',
-    per: '',
-    perEdited: false,
-    name: '',
-    firstMonth: currentSalaryMonth(ctx.getData(), ctx.today),
-  };
-  const autoPer = () => {
-    const t = parseAmount(form.total);
-    const n = parseAmount(form.periods);
-    if (!form.perEdited && t && n) form.per = String(Math.round(t / n));
-  };
-  let saved = false;
-  openSheet({
-    title: '新增分期',
+    title: '下次領薪日',
     html: () => `
-      <label class="field"><span class="field-label">總額</span>${amountInputHtml('data-f="total"', form.total)}</label>
-      <label class="field"><span class="field-label">期數</span>${amountInputHtml('data-f="periods"', form.periods, '例如 6')}</label>
-      <label class="field"><span class="field-label">每期金額<small>自動算 round(總額 ÷ 期數)，可以改</small></span>${amountInputHtml('data-f="per"', form.per)}</label>
-      <label class="field"><span class="field-label">名稱</span><input class="input" type="text" data-f="name" value="${escapeHtml(form.name)}" placeholder="例如：手機"></label>
-      <label class="field"><span class="field-label">第一期月份</span><input class="input n" type="month" data-f="firstMonth" value="${form.firstMonth}"></label>
-      <button class="btn btn-primary" data-action="saveInst" style="margin-top:20px">儲存分期</button>`,
-    onChange: (input, sheet) => {
-      const f = input.dataset.f;
-      if (!f) return;
-      form[f] = input.value.trim();
-      if (f === 'per') form.perEdited = form.per !== '';
-      if (f === 'total' || f === 'periods') autoPer();
-      sheet.rerender();
-    },
+      <div class="field"><span>哪一天</span>${dateBox('date', date, { min, label: '下次領薪日' })}</div>
+      <p class="hint">遇到假日會提早，記得改。</p>
+      <button class="btn primary" data-action="save" style="margin-top:12px">儲存</button>
+      <button class="btn small" data-action="early" style="margin-top:12px">薪水已經進來了，開始新的一期</button>`,
+    onChange: (input, sheet) => { if (isValidDate(input.value)) date = input.value; sheet.draw(); },
     onClick: (btn, sheet) => {
-      if (btn.dataset.action !== 'saveInst') return;
-      // 先把還沒觸發 change 的欄位讀進來
-      sheet.el.querySelectorAll('[data-f]').forEach((i) => { form[i.dataset.f] = i.value.trim(); });
-      autoPer();
-      const periods = parseAmount(form.periods);
-      const per = parseAmount(form.per);
-      if (!periods || periods < 1) { toast('期數至少 1 期', 'error'); return; }
-      if (per === null) { toast('每期金額要是 0 以上的整數', 'error'); return; }
-      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(form.firstMonth)) { toast('第一期月份格式是 YYYY-MM', 'error'); return; }
-      const name = form.name || '分期';
-      ctx.commit((d) => {
-        d.installments.push({ id: newId(), name, amountPerPeriod: per, periods, firstMonth: form.firstMonth, overrides: {} });
-      });
-      saved = true;
-      toast('已新增分期');
+      if (btn.dataset.action === 'early') { sheet.close(); ctx.go('payday'); return; }
+      if (date < min) { toast(`要晚於這期的開始日（${shortDate(p.startDate)}）`, 'error'); return; }
+      ctx.commit(() => { p.nextPayDate = date; });
       sheet.close();
+      after();
     },
-    onClose: () => { if (onSaved) onSaved(saved); },
   });
 }
 
-function openInstallmentEdit(ctx, id, after) {
-  const inst = () => ctx.getData().installments.find((x) => x.id === id);
-  const month = () => currentSalaryMonth(ctx.getData(), ctx.today);
+// ───────────── 編輯項目、訂閱 ─────────────
+
+function openItem(ctx, id, newGroup, after) {
+  const data = ctx.getData();
+  const index = data.periods.length - 1;
+  const period = data.periods[index] || null;
+  const item = id ? data.items.find((i) => i.id === id) : null;
+  const group = item ? item.group : newGroup;
+  const isSub = group === 'sub';
+  const hasOverride = !!item && !!period && id in period.overrides;
+  // 每期的項目顯示這期的金額；每年的項目一律填全年金額
+  const shown = !item ? '' : (item.cycle !== 'yearly' && hasOverride ? period.overrides[id] : item.amount);
+  const f = {
+    name: item ? item.name : '', amount: item ? String(shown) : '',
+    cycle: item ? item.cycle : 'period', dueMonth: (item && item.dueMonth) || Number(ctx.today.slice(5, 7)), mode: item ? item.mode : 'single',
+  };
+  const amount = () => parseAmount(f.amount || '0');
+  const amountChanged = () => !!item && amount() !== shown;
+  // 只有改每期、每年項目的金額，才分「只改這期」和「以後都改」
+  const twoWays = () => amountChanged() && !!period && f.cycle === item.cycle && f.cycle !== 'once';
+
+  // 把表單套到資料上。scope：'this' 只改這期、'always' 以後都改
+  function apply(d, scope) {
+    const p = d.periods[index];
+    let it = d.items.find((i) => i.id === id);
+    if (!it) {
+      const order = d.items.filter((i) => i.group === group).reduce((m, i) => Math.max(m, i.order + 1), 0);
+      it = { id: newId(), group, amount: 0, oncePeriodId: null, order, endedAfterPeriodId: null };
+      d.items.push(it);
+    }
+    it.name = f.name.trim();
+    it.mode = f.mode;
+    if (f.cycle !== it.cycle) it.oncePeriodId = f.cycle === 'once' && p ? p.id : null;
+    const cycleChanged = !!item && f.cycle !== item.cycle;
+    it.cycle = f.cycle;
+    it.dueMonth = f.cycle === 'yearly' ? f.dueMonth : null;
+    if (item && !cycleChanged && !amountChanged()) return;
+    if (scope === 'this') {
+      p.overrides[id] = f.cycle === 'yearly' ? Math.round(amount() / 12) : amount();
+      if (p.overrides[id] === itemBase(it)) delete p.overrides[id];
+    } else {
+      it.amount = amount();
+      if (p && item) delete p.overrides[id];
+    }
+  }
+
+  // 即時顯示每天的額度從多少變多少
+  function effectHtml() {
+    const now = currentView(data, ctx.today);
+    const copy = JSON.parse(JSON.stringify(data));
+    apply(copy, twoWays() ? 'this' : 'always');
+    const next = currentView(copy, ctx.today);
+    if (now.daily === next.daily && item) return '';
+    const text = amountChanged() ? `從 ${formatAmount(shown)} 改成 ${formatAmount(amount())}，` : '';
+    const perDay = period && now.daysLeft > 0 && !activeTrip(data);
+    const [a, b] = perDay ? [now.quota, next.quota] : [now.daily, next.daily];
+    return `<div class="between"><span class="muted">${text}${perDay ? '每天能花' : '日常'}</span><span class="n"><span class="muted">${formatAmount(a)} → </span><span class="strong ${b < a ? 'amber' : 'green'}">${formatAmount(b)}</span></span></div>`;
+  }
+
+  const buttonsHtml = () => (twoWays()
+    ? '<div class="grid2"><button class="btn primary" data-action="this" style="font-size:16px">只改這期</button><button class="btn outline" data-action="always" style="font-size:16px">以後都改</button></div>'
+    : '<button class="btn primary" data-action="always">儲存</button>');
+
+  function extraHtml() {
+    if (!item) return '';
+    const out = [];
+    const cur = currentView(data, ctx.today).items.find((i) => i.id === id);
+    if (hasOverride) out.push(`<p class="hint">平常每期留 ${formatAmount(itemBase(item))}，只有這期留 ${formatAmount(period.overrides[id])}。</p><button class="btn small" data-action="restore">恢復平常的金額</button>`);
+    if (period && item.mode !== 'single' && cur && cur.remaining > 0 && cur.paid + cur.reserved > 0) {
+      out.push(`<button class="btn small" data-action="release" style="margin-top:8px">這期用不到了，剩下的 ${formatAmount(cur.remaining)} 回到日常</button>`);
+    }
+    out.push('<div class="grid2" style="margin-top:8px"><button class="btn small" data-action="move" data-dir="-1">↑ 往上移</button><button class="btn small" data-action="move" data-dir="1">↓ 往下移</button></div>');
+    if (period && hasEntriesIn(data, id, index)) {
+      if (item.cycle === 'once') out.push('<p class="hint" style="text-align:center">這期已經有記帳，不能刪除。下一期就會消失。</p>');
+      else if (item.endedAfterPeriodId) out.push('<button class="link green center" data-action="unend">下期照常出現</button>');
+      else out.push('<p class="hint" style="margin-bottom:0;text-align:center">這期已經有記帳，不能刪除。</p><button class="link red center" data-action="end">下期起不再出現</button>');
+    } else out.push(`<button class="link red center" data-action="delete">刪除這個${isSub ? '訂閱' : '項目'}</button>`);
+    return out.join('');
+  }
+
   openSheet({
-    title: '編輯分期',
-    html: () => {
-      const it = inst();
-      if (!it) return '<p class="hint">這筆分期已經刪除。</p>';
-      const k = installmentIndex(it, month());
-      const ov = it.overrides && month() in it.overrides ? it.overrides[month()] : null;
-      return `
-        <label class="field"><span class="field-label">名稱</span><input class="input" type="text" data-f="name" value="${escapeHtml(it.name)}"></label>
-        <label class="field"><span class="field-label">每期金額</span>${amountInputHtml('data-f="amountPerPeriod"', it.amountPerPeriod)}</label>
-        <label class="field"><span class="field-label">總期數</span>${amountInputHtml('data-f="periods"', it.periods)}</label>
-        <label class="field"><span class="field-label">第一期月份</span><input class="input n" type="month" data-f="firstMonth" value="${it.firstMonth}"></label>
-        ${k ? `<label class="field"><span class="field-label">這期（${Number(month().slice(5))} 月）調整金額<small>留空 = ${formatAmount(it.amountPerPeriod)}</small></span>
-          ${amountInputHtml('data-f="override"', ov)}</label>
-          <p class="hint">第 ${k} 期，共 ${it.periods} 期；最後一期是 ${addMonths(it.firstMonth, it.periods - 1)}。</p>` : ''}
-        <button class="btn btn-danger" data-action="deleteInst" style="margin-top:20px">刪除這筆分期</button>`;
+    title: item ? item.name : `新增${isSub ? '訂閱' : '項目'}`,
+    html: () => `
+      <label class="field" style="margin-top:8px"><span>名稱</span><input class="input" type="text" data-f="name" value="${escapeHtml(f.name)}" autocomplete="off" maxlength="20"></label>
+      <label class="field"><span>${f.cycle === 'yearly' ? '全年金額' : '金額'}</span>${amountInput('amount', f.amount)}</label>
+      <div class="field"><span>多久一次</span><div class="${isSub ? 'grid2' : 'grid3'}">${chips('cycle', [['period', '每期'], ['yearly', '每年'], ...(isSub ? [] : [['once', '只有這期']])], f.cycle)}</div></div>
+      ${f.cycle === 'yearly' ? `<label class="field"><span>哪個月繳（每期先留 1/12）</span><select class="input" data-f="dueMonth">${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${f.dueMonth === i + 1 ? 'selected' : ''}>${i + 1} 月</option>`).join('')}</select></label>` : ''}
+      ${isSub ? '' : `<div class="field"><span>怎麼付</span><div class="grid3">${chips('mode', Object.entries(MODE), f.mode)}</div></div>`}
+      <div id="effect" style="min-height:24px;margin:20px 0 16px;padding-top:14px;border-top:1px solid var(--border);font-size:15px">${effectHtml()}</div>
+      <div id="buttons">${buttonsHtml()}</div>
+      <div style="margin-top:12px">${extraHtml()}</div>`,
+    onInput: (input, sheet) => {
+      if (input.dataset.f === 'amount') input.value = digits(input.value, 7);
+      if (input.dataset.f === 'dueMonth') return;
+      f[input.dataset.f] = input.value;
+      sheet.el.querySelector('#effect').innerHTML = effectHtml();
+      sheet.el.querySelector('#buttons').innerHTML = buttonsHtml();
     },
-    onChange: (input, sheet) => {
-      const it = inst();
-      if (!it) return;
-      const f = input.dataset.f;
-      if (f === 'name') {
-        const name = readName(input, it.name);
-        if (name === null) return;
-        ctx.commit(() => { it.name = name; });
-      } else if (f === 'amountPerPeriod') {
-        const n = readAmount(input, it.amountPerPeriod);
-        if (n === null) return;
-        ctx.commit(() => { it.amountPerPeriod = n; });
-      } else if (f === 'periods') {
-        const n = readAmount(input, it.periods);
-        if (n === null) return;
-        if (n < 1) { input.value = String(it.periods); toast('期數至少 1 期', 'error'); return; }
-        ctx.commit(() => { it.periods = n; });
-      } else if (f === 'firstMonth') {
-        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(input.value)) { input.value = it.firstMonth; toast('月份格式是 YYYY-MM', 'error'); return; }
-        ctx.commit(() => { it.firstMonth = input.value; });
-      } else if (f === 'override') {
-        const m = month();
-        if (input.value.trim() === '') {
-          ctx.commit(() => { if (it.overrides) delete it.overrides[m]; });
-        } else {
-          const n = readAmount(input, it.overrides ? it.overrides[m] : null);
-          if (n === null) return;
-          ctx.commit(() => { it.overrides = it.overrides || {}; it.overrides[m] = n; });
-        }
+    onChange: (input) => { if (input.dataset.f === 'dueMonth') f.dueMonth = Number(input.value); },
+    onClick: (btn, sheet) => {
+      const { action, pick, v } = btn.dataset;
+      if (pick) { f[pick] = v; sheet.draw(); return; }
+      if (action === 'this' || action === 'always') {
+        if (!f.name.trim()) { toast('請填名稱', 'error'); return; }
+        ctx.commit((d) => apply(d, action));
+      } else if (action === 'restore') {
+        ctx.commit(() => { delete period.overrides[id]; });
+      } else if (action === 'release') {
+        const cur = currentView(data, ctx.today).items.find((i) => i.id === id);
+        ctx.commit(() => { period.overrides[id] = releaseAmount(cur); });
+        toast(`剩下的 ${formatAmount(cur.remaining)} 回到日常`);
+      } else if (action === 'end') {
+        ctx.commit(() => { item.endedAfterPeriodId = period.id; });
+      } else if (action === 'unend') {
+        ctx.commit(() => { item.endedAfterPeriodId = null; });
+      } else if (action === 'delete') {
+        if (!confirm(`刪除「${item.name}」？${period ? '這期先留的錢會回到日常。' : ''}`)) return;
+        ctx.commit((d) => {
+          d.items = d.items.filter((i) => i.id !== id);
+          if (period) { delete period.overrides[id]; delete period.cuts[id]; }
+        });
+      } else if (action === 'move') {
+        moveInList(ctx, currentView(data, ctx.today).items.filter((i) => i.group === group).map((i) => i.id), id, Number(btn.dataset.dir));
+        after();
+        return;
       }
-      if (isInstallmentFinished(it, month())) toast(`「${it.name}」已經繳完，會從清單隱藏`);
-      sheet.rerender();
+      sheet.close();
+      after();
+    },
+  });
+}
+
+// 調整順序：依目前看得到的順序交換，再把所有項目重新編號
+function moveInList(ctx, visible, id, dir) {
+  const i = visible.indexOf(id);
+  const j = i + dir;
+  if (j < 0 || j >= visible.length) { toast(dir < 0 ? '已經在最上面' : '已經在最下面'); return; }
+  ctx.commit((d) => {
+    const a = d.items.find((x) => x.id === id);
+    const b = d.items.find((x) => x.id === visible[j]);
+    [a.order, b.order] = [b.order, a.order];
+  });
+  toast(dir < 0 ? '已往上移' : '已往下移');
+}
+
+// ───────────── 分期 ─────────────
+
+function openInstallment(ctx, id, after) {
+  const data = ctx.getData();
+  const p = data.periods[data.periods.length - 1];
+  const inst = id ? data.installments.find((i) => i.id === id) : null;
+  const f = inst ? { name: inst.name, per: String(inst.amountPerPeriod), periods: String(inst.periods), firstMonth: inst.firstMonth, overrides: { ...inst.overrides } }
+    : { name: '', per: '', periods: '', firstMonth: monthOf(p ? p.startDate : ctx.today), overrides: {} };
+  const monthsHtml = () => {
+    const n = Math.min(parseAmount(f.periods) || 0, 120);
+    return Array.from({ length: n }, (_, i) => addMonths(f.firstMonth, i))
+      .map((m, i) => `<label class="card-row"><span>${m} <span class="sub">第 ${i + 1} 期</span></span><input type="text" inputmode="numeric" data-month="${m}" value="${m in f.overrides ? f.overrides[m] : ''}" placeholder="${escapeHtml(f.per || '0')}"></label>`).join('');
+  };
+  openSheet({
+    title: inst ? inst.name : '新增分期',
+    html: () => `
+      <p class="hint">分期只先留錢，不用記帳，因為信用卡會自動入帳。</p>
+      <label class="field"><span>名稱</span><input class="input" type="text" data-f="name" value="${escapeHtml(f.name)}" autocomplete="off" maxlength="20"></label>
+      <div class="grid2"><label class="field"><span>每期金額</span>${amountInput('per', f.per)}</label><label class="field"><span>總期數</span>${amountInput('periods', f.periods)}</label></div>
+      <label class="field"><span>第一期月份</span><input class="input n" type="month" data-f="firstMonth" value="${f.firstMonth}"></label>
+      <details style="margin-top:8px"><summary>某個月金額不一樣</summary>${monthsHtml() || '<p class="hint">先填總期數。</p>'}</details>
+      <button class="btn primary" data-action="save" style="margin-top:16px">儲存</button>
+      ${inst ? '<button class="link red center" data-action="delete" style="margin-top:8px">刪除這筆分期</button>' : ''}`,
+    onInput: (input) => {
+      const { f: key, month } = input.dataset;
+      if (month) {
+        input.value = digits(input.value, 7);
+        if (input.value === '') delete f.overrides[month]; else f.overrides[month] = Number(input.value);
+      } else {
+        if (key === 'per') input.value = digits(input.value, 7);
+        if (key === 'periods') input.value = digits(input.value, 3);
+        f[key] = input.value;
+      }
+    },
+    // 期數、第一期月份改了，下面的月份清單跟著變
+    onChange: (input, sheet) => {
+      if (input.dataset.month || input.dataset.f === 'name') return;
+      const box = sheet.el.querySelector('details');
+      if (/^\d{4}-\d{2}$/.test(f.firstMonth)) box.innerHTML = `<summary>某個月金額不一樣</summary>${monthsHtml()}`;
     },
     onClick: (btn, sheet) => {
-      const it = inst();
-      if (btn.dataset.action !== 'deleteInst' || !it) return;
-      if (!confirm(`刪除分期「${it.name}」？`)) return;
-      ctx.commit((d) => { d.installments = d.installments.filter((x) => x.id !== id); });
+      if (btn.dataset.action === 'delete') {
+        if (!confirm(`刪除分期「${inst.name}」？這期先留的錢會回到日常。`)) return;
+        ctx.commit((d) => { d.installments = d.installments.filter((i) => i.id !== id); });
+      } else {
+        const per = parseAmount(f.per);
+        const n = parseAmount(f.periods);
+        if (!f.name.trim() || per === null || !n || !/^\d{4}-(0[1-9]|1[0-2])$/.test(f.firstMonth)) { toast('名稱、每期金額、總期數、第一期月份都要填', 'error'); return; }
+        const last = addMonths(f.firstMonth, n - 1);
+        const overrides = Object.fromEntries(Object.entries(f.overrides).filter(([m]) => m >= f.firstMonth && m <= last));
+        const values = { name: f.name.trim(), amountPerPeriod: per, periods: n, firstMonth: f.firstMonth, overrides };
+        ctx.commit((d) => { if (inst) Object.assign(inst, values); else d.installments.push({ id: newId(), ...values }); });
+        if (isInstallmentFinished({ ...values }, monthOf(p ? p.startDate : ctx.today))) toast('這筆分期已經繳完，不會顯示');
+      }
       sheet.close();
+      after();
     },
-    onClose: after,
   });
 }

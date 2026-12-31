@@ -1,137 +1,79 @@
-// 出差（SPEC 3.6）：開始、我回來了、取消這次出差
+// 出差（SPEC 3.7）：開始、我回來了（補記還沒付的項目）、取消
 
-import { tripStatus, shortDate, isValidDate } from '../calc.js';
+import { activeTrip, endTrip, cancelTrip, currentView, homeLists, entryDateProblem, defaultOverTo, isValidDate, shortDate } from '../calc.js';
 import { newId } from '../storage.js';
-import { toast, openSheet } from './dom.js';
+import { escapeHtml, money, dateBox, openSheet, toast } from './dom.js';
 
-// 計畫頁的「出差中」開關：依目前狀態打開對應的面板
-export function openTripSheet(ctx, after) {
-  const data = ctx.getData();
-  if (data.periods.length === 0) {
-    toast('做完第一次對帳後才能開始出差');
-    return;
-  }
-  const state = tripStatus(data).state;
-  if (state === 'none') openStartSheet(ctx, after);
-  else if (state === 'active') openActiveSheet(ctx, after);
-  else openReturnedSheet(ctx, after);
+// 計畫頁的開關、首頁的「我回來了」都從這裡進來
+export function openTrip(ctx, after) {
+  if (ctx.getData().periods.length === 0) toast('先按「薪水進來」，開始第一期');
+  else if (activeTrip(ctx.getData())) openReturn(ctx, after);
+  else openStart(ctx, after);
 }
 
-// 開始出差：選出發日（預設今天，可以改成今天以前、本期之內）
-function openStartSheet(ctx, after) {
-  const period = ctx.getData().periods[ctx.getData().periods.length - 1];
-  const min = period.checkDate;
-  let date = ctx.today;
+function openStart(ctx, after) {
+  const { periods, trips } = ctx.getData();
+  const min = periods[periods.length - 1].startDate;
+  let start = ctx.today;
   openSheet({
     title: '開始出差',
     html: () => `
-      <p class="muted">出差中不顯示可以花的錢。仍然可以記帳，但只供查看，不影響任何計算。</p>
-      <label class="field"><span class="field-label">出發日</span>
-        <input class="input n" type="date" data-f="start" value="${date}" min="${min}" max="${ctx.today}"></label>
-      <p class="field-error" id="trip-err" hidden></p>
-      <button class="btn btn-primary" data-action="start" style="margin-top:20px">開始出差</button>`,
-    onChange: (input) => { if (input.dataset.f === 'start') date = input.value; },
+      <p class="hint">出差時日常只給在家的天數，沒用到的變成存款。領薪、對帳、記帳照常。</p>
+      <div class="field"><span>哪天出發（出發當天算出差）</span>${dateBox('start', start, { min, max: ctx.today, label: '哪天出發' })}</div>
+      <button class="btn primary" data-action="start" style="margin-top:20px">開始出差</button>`,
+    onChange: (input, sheet) => { if (isValidDate(input.value)) start = input.value; sheet.draw(); },
     onClick: (btn, sheet) => {
-      if (btn.dataset.action !== 'start') return;
-      date = sheet.el.querySelector('[data-f="start"]').value;
-      const err = sheet.el.querySelector('#trip-err');
+      const last = trips[trips.length - 1];
       let problem = null;
-      if (!isValidDate(date)) problem = '日期格式不正確';
-      else if (date > ctx.today) problem = '出發日不能是未來';
-      else if (date < min) problem = `出發日要在這一期之內（${shortDate(min)} 以後）`;
-      if (problem) { err.textContent = problem; err.hidden = false; return; }
-      ctx.commit((d) => {
-        d.trips.push({ id: newId(), startDate: date, endDate: null });
-        d.periods[d.periods.length - 1].paused = true;
-      });
-      toast('出差中，回來後按「我回來了」');
+      if (start > ctx.today) problem = '出發日不能是未來';
+      else if (start < min) problem = `出發日要在這一期之內（${shortDate(min)} 之後）`;
+      else if (last && start < last.endDate) problem = `上次出差 ${shortDate(last.endDate)} 才回來`;
+      if (problem) { toast(problem, 'error'); return; }
+      ctx.commit((d) => { d.trips.push({ id: newId(), startDate: start, endDate: null }); });
       sheet.close();
+      after();
     },
-    onClose: after,
   });
 }
 
-// 出差中：我回來了、取消這次出差
-function openActiveSheet(ctx, after) {
-  const trip = tripStatus(ctx.getData()).trip;
-  openSheet({
-    title: '出差中',
-    html: () => `
-      <p class="muted">${shortDate(trip.startDate)} 出發。</p>
-      <button class="btn" data-action="back" style="margin-top:12px">我回來了</button>
-      <button class="btn btn-danger" data-action="cancel" style="margin-top:12px">取消這次出差</button>
-      <p class="hint">誤按時才取消：取消後恢復原本的計算，出差期間記的帳照常計算。</p>`,
-    onClick: (btn, sheet) => {
-      if (btn.dataset.action === 'back') {
-        sheet.close();
-        openReturnSheet(ctx, after);
-      } else if (btn.dataset.action === 'cancel') {
-        if (cancelTrip(ctx)) sheet.close();
-      }
-    },
-    onClose: after,
-  });
-}
-
-// 回來了、還沒對帳
-function openReturnedSheet(ctx, after) {
-  const trip = tripStatus(ctx.getData()).trip;
-  openSheet({
-    title: '出差回來了',
-    html: () => `
-      <p class="muted">${trip ? `${shortDate(trip.startDate)} 出發，${shortDate(trip.endDate)} 回來。` : ''}做一次對帳就會重新開始算。</p>
-      <button class="btn btn-primary" data-action="check" style="margin-top:12px">去對帳</button>
-      <button class="btn btn-danger" data-action="cancel" style="margin-top:12px">取消這次出差</button>`,
-    onClick: (btn, sheet) => {
-      if (btn.dataset.action === 'check') {
-        sheet.close();
-        ctx.go('check');
-      } else if (btn.dataset.action === 'cancel') {
-        if (cancelTrip(ctx)) sheet.close();
-      }
-    },
-    onClose: after,
-  });
-}
-
-// 我回來了：確認回來日期（預設今天）
-export function openReturnSheet(ctx, after) {
-  const trip = tripStatus(ctx.getData()).trip;
-  if (!trip) return;
-  let date = ctx.today;
+function openReturn(ctx, after) {
+  const trip = activeTrip(ctx.getData());
+  const lists = homeLists(currentView(ctx.getData(), ctx.today));
+  const unpaid = [...lists.unpaidPlan, ...lists.unpaidSubs];
+  const f = { end: ctx.today, date: ctx.today, checked: new Set() };
   openSheet({
     title: '我回來了',
     html: () => `
-      <label class="field"><span class="field-label">回來日期</span>
-        <input class="input n" type="date" data-f="end" value="${date}" min="${trip.startDate}" max="${ctx.today}"></label>
-      <p class="field-error" id="trip-err" hidden></p>
-      <p class="hint">回來後做一次對帳，才會重新開始算。對帳前首頁不顯示可以花的錢。</p>
-      <button class="btn btn-primary" data-action="confirm" style="margin-top:20px">確認回來</button>`,
-    onChange: (input) => { if (input.dataset.f === 'end') date = input.value; },
+      <div class="field"><span>哪天回來（回來當天算在家）</span>${dateBox('end', f.end, { min: trip.startDate, max: ctx.today, label: '哪天回來' })}</div>
+      ${unpaid.length ? `
+        <div class="list-head"><span>出差時已經付掉的，勾起來補記</span></div>
+        <div class="list">${unpaid.map((i) => `<button class="row" data-action="check" data-id="${i.id}" role="checkbox" aria-checked="${f.checked.has(i.id)}"><span><span class="${f.checked.has(i.id) ? 'green' : 'muted'}" style="display:inline-block;width:26px">${f.checked.has(i.id) ? '✓' : '○'}</span>${escapeHtml(i.name)}</span>${money(i.shown)}</button>`).join('')}</div>
+        ${f.checked.size ? `<div class="field"><span>補記的日期</span>${dateBox('date', f.date, { min: ctx.getData().periods[0].startDate, max: ctx.today, label: '補記的日期' })}</div>` : ''}` : ''}
+      <button class="btn primary" data-action="done" style="margin-top:20px">${f.checked.size ? `回來了，補記 ${f.checked.size} 筆` : '回來了'}</button>
+      <button class="link center" data-action="cancel" style="margin-top:8px">取消這次出差（誤按時用）</button>`,
+    onChange: (input, sheet) => { if (isValidDate(input.value)) f[input.dataset.f] = input.value; sheet.draw(); },
     onClick: (btn, sheet) => {
-      if (btn.dataset.action !== 'confirm') return;
-      date = sheet.el.querySelector('[data-f="end"]').value;
-      const err = sheet.el.querySelector('#trip-err');
-      let problem = null;
-      if (!isValidDate(date)) problem = '日期格式不正確';
-      else if (date > ctx.today) problem = '回來日期不能是未來';
-      else if (date < trip.startDate) problem = '回來日期不能早於出發日';
-      if (problem) { err.textContent = problem; err.hidden = false; return; }
-      ctx.commit((d) => { d.trips[d.trips.length - 1].endDate = date; });
-      toast('歡迎回來，做一次對帳重新開始');
+      const { action, id } = btn.dataset;
+      if (action === 'check') {
+        if (f.checked.has(id)) f.checked.delete(id); else f.checked.add(id);
+        sheet.draw();
+        return;
+      }
+      if (action === 'cancel') {
+        if (!confirm('取消這次出差？每天的額度會恢復成沒出差的樣子，記帳不受影響。')) return;
+        ctx.replace(cancelTrip(ctx.getData()));
+      } else {
+        const problem = f.end < trip.startDate || f.end > ctx.today ? '回來的日期要在出發日到今天之間'
+          : (f.checked.size ? entryDateProblem(f.date, ctx.today, ctx.getData().periods) : null);
+        if (problem) { toast(problem, 'error'); return; }
+        const next = endTrip(ctx.getData(), f.end);
+        unpaid.filter((i) => f.checked.has(i.id)).forEach((i) => {
+          next.entries.push({ id: newId(), amount: i.shown, date: f.date, note: '', createdAt: ctx.nowIso(), source: 'item', itemId: i.id, tag: null, overTo: defaultOverTo(i) });
+        });
+        ctx.replace(next);
+      }
       sheet.close();
+      after();
     },
-    onClose: after,
   });
-}
-
-// 取消這次出差（給誤按時使用）
-function cancelTrip(ctx) {
-  if (!confirm('取消這次出差？出差期間記的帳會照常計算。')) return false;
-  ctx.commit((d) => {
-    d.trips.pop();
-    d.periods[d.periods.length - 1].paused = false;
-  });
-  toast('已取消出差');
-  return true;
 }

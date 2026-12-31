@@ -1,245 +1,204 @@
-// 對帳頁（SPEC 3.5、4.2）
-// 新的對帳：結束上一期（存計畫快照），開始新的一期
-// 重新編輯：只能改最近一次對帳的數字，不改變開始時間和薪水月份
+// 對帳頁、填對帳、調整計畫（SPEC 3.6，設計圖 7、8、9）
 
 import {
-  formatAmount, parseAmount, calcPlan, calcCheck, paidAddBack, isLateCheck, itemMonthly, installmentAmount,
-  defaultSalaryMonth, canUseSalaryMonth, usedSalaryMonths, reuseSalaryMonth, tripStatus, planSnapshot,
-  compareCheck, addMonths, monthOf, periodSalary, checkDates,
+  currentView, makeDraft, syncDraft, checkResult, checkVerdict, finishCheck, cutRows, stepCut, checkSeries, compareChecks,
+  activeTrip, shortDate, formatAmount,
 } from '../calc.js';
 import { newId } from '../storage.js';
-import { escapeHtml, toast, openSheet, amountInputHtml } from './dom.js';
-import { readAmount } from './plan.js';
+import { savingsChart } from '../donut.js';
+import { escapeHtml, money, digits, openSheet, toast, blurOnEnter } from './dom.js';
+import { openCards } from './settings.js';
 
-export function renderCheck(root, ctx, editMode) {
+const currentPeriod = (data) => data.periods[data.periods.length - 1];
+const verdictHtml = (diff) => { const r = checkVerdict(diff); return `<span class="${r.kind === 'short' ? 'amber' : 'green'}">${r.text}</span>`; };
+const needHtml = (need, diff) => `<div class="muted" style="margin-top:4px;font-size:15px">這期計畫還要用 ${money(need)}，${verdictHtml(diff)}</div>`;
+
+// ───────────── 對帳頁 ─────────────
+
+export function renderCheck(el, ctx) {
   const data = ctx.getData();
-  const el = document.createElement('div');
-  root.replaceChildren(el);
-
-  const last = data.periods[data.periods.length - 1] || null;
-  if (editMode && !last) { ctx.go('check'); return; }
-  if (!editMode && tripStatus(data).state === 'active') {
-    el.innerHTML = `
-      <div class="page no-tabbar">
-        <div class="top"><h1>對帳</h1><button class="link" data-action="later">返回</button></div>
-        <p class="muted" style="margin-top:24px">出差中不能對帳。回來後按「我回來了」，再來對帳。</p>
-      </div>`;
-    el.querySelector('[data-action="later"]').addEventListener('click', () => ctx.go('home'));
+  const period = currentPeriod(data);
+  if (!period) {
+    el.innerHTML = '<div class="page"><div class="top"><h1>對帳</h1></div><p class="empty">開始第一期後，信用卡帳單出來就可以對帳。</p></div>';
     return;
   }
-
-  // 表單狀態
-  const reuse = reuseSalaryMonth(data);
-  const used = usedSalaryMonths(data);
-  const form = editMode
-    ? {
-      salaryMonth: last.salaryMonth,
-      salary: periodSalary(data, last),
-      bank: String(last.check.bank),
-      bill: String(last.check.bill),
-      paid: new Set(last.check.paidIds),
-    }
-    : {
-      salaryMonth: defaultSalaryMonth(ctx.today, used, reuse),
-      salary: data.settings.defaultSalary,
-      bank: '',
-      bill: '',
-      paid: new Set(),
-    };
-  const checkDate = editMode ? last.checkDate : ctx.today;
-  const prevPeriod = editMode ? data.periods[data.periods.length - 2] : last;
-  const prevNet = prevPeriod ? prevPeriod.check.debt - prevPeriod.check.saved : null;
-
-  // 「已經轉出去」可以勾的項目；晚超過 3 天時，訂閱和分期也列進來
-  const paidOptions = () => {
-    const fixed = data.fixedExpenses.slice().sort((a, b) => a.order - b.order).map((f) => ({ id: f.id, name: f.name, amount: itemMonthly(f) }));
-    if (!isLateCheck(form.salaryMonth, data.settings.checkDay, checkDate)) return { late: false, items: fixed };
-    const subs = data.subscriptions.slice().sort((a, b) => a.order - b.order).map((f) => ({ id: f.id, name: f.name, amount: itemMonthly(f) }));
-    const inst = data.installments.filter((i) => installmentAmount(i, form.salaryMonth) > 0)
-      .map((i) => ({ id: i.id, name: i.name, amount: installmentAmount(i, form.salaryMonth) }));
-    return { late: true, items: [...fixed, ...subs, ...inst] };
-  };
-
-  const compute = () => {
-    const plan = calcPlan({
-      salary: form.salary,
-      extraIncome: editMode ? last.extraIncome : [],
-      fixedExpenses: data.fixedExpenses,
-      subscriptions: data.subscriptions,
-      installments: data.installments,
-      familyMeal: data.settings.familyMeal,
-      salaryMonth: form.salaryMonth,
-    });
-    const ids = paidOptions().items.map((x) => x.id).filter((id) => form.paid.has(id));
-    const paidAmount = paidAddBack(ids, { fixedExpenses: data.fixedExpenses, subscriptions: data.subscriptions, installments: data.installments, salaryMonth: form.salaryMonth });
-    const bank = parseAmount(form.bank);
-    const bill = form.bill.trim() === '' ? 0 : parseAmount(form.bill);
-    const r = calcCheck({ plan, salaryMonth: form.salaryMonth, checkDay: data.settings.checkDay, checkDate, bank: bank ?? 0, bill: bill ?? 0, paidAmount });
-    return { r, ids, paidAmount, bank, bill, plan };
-  };
-
-  const resultHtml = () => {
-    const { r, bank } = compute();
-    if (!r.ok) {
-      return `<div class="label-15 red">這個薪水月份的下次對帳日（${r.next}）已經過了，請改選下一個月份。</div>`;
-    }
-    if (bank === null) return '<div class="label-15">填戶頭餘額後，這裡會算出結果。</div>';
-    const net = r.debt - r.saved;
-    const cmp = compareCheck(prevNet, net);
-    return `
-      <div class="label-15">${r.debt > 0 ? '已預支' : '沒有預支，存下'}</div>
-      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-top:4px;gap:12px">
-        <span class="n big ${r.debt > 0 ? 'amber' : 'green'}">${formatAmount(r.debt > 0 ? r.debt : r.saved)}</span>
-        ${cmp ? `<span style="font-size:15px;color:${cmp.good ? 'var(--green)' : 'var(--red)'}">${escapeHtml(cmp.text)}</span>` : ''}
-      </div>
-      <div class="hint n">手上 ${formatAmount(r.have)}／該有 ${formatAmount(r.target)}</div>`;
-  };
-
+  const checks = data.periods.flatMap((p) => p.checks).reverse();   // 新的在前
+  let selected = null;
   const draw = () => {
-    const opts = paidOptions();
-    el.innerHTML = `
-      <div class="page no-tabbar check">
-        <div class="top"><h1>${editMode ? '重新編輯對帳' : '對帳'}</h1><button class="link" data-action="later">${editMode ? '取消' : '晚點再說'}</button></div>
-        <div class="label-15" style="line-height:1.5;margin-top:4px">${editMode
-          ? '只能修改打錯的數字，不會改變這一期開始的時間。'
-          : '薪水進來、帳單也出來後，挑一天填。<br>先照 Google Sheet 跟姐姐結清，再填餘額。'}</div>
-        <button class="row-btn" data-action="salary" style="margin-top:16px">
-          <span>${Number(form.salaryMonth.slice(5))} 月薪水<span class="sub">${form.salaryMonth}</span></span>
-          <span class="n">${formatAmount(form.salary)} ›</span>
-        </button>
-        <label class="field" style="margin-top:24px"><span class="field-label">戶頭餘額</span>
-          ${amountInputHtml('data-f="bank"', form.bank)}</label>
-        <label class="field" style="margin-top:24px"><span class="field-label">剛出的帳單金額<small>出帳後又刷的也加進來</small></span>
-          ${amountInputHtml('data-f="bill"', form.bill, '0')}</label>
-        <div class="field" style="margin-top:24px">
-          <span class="field-label">${opts.late ? '已經付掉或刷掉的' : '領薪後已經轉出去的'}<small>不在上面的餘額裡了</small></span>
-          ${opts.items.length === 0 ? '<p class="hint">沒有固定支出。</p>' : `<div class="chips">
-            ${opts.items.map((x) => `<button class="chip" data-action="paid" data-id="${escapeHtml(x.id)}" aria-pressed="${form.paid.has(x.id)}">${escapeHtml(x.name)}</button>`).join('')}
-          </div>`}
-        </div>
-        <div class="result" id="check-result">${resultHtml()}</div>
-        <button class="btn btn-primary" data-action="done">完成</button>
-      </div>`;
-  };
-
-  const updateResult = () => {
-    const box = el.querySelector('#check-result');
-    if (box) box.innerHTML = resultHtml();
-  };
-
-  el.addEventListener('input', (e) => {
-    const f = e.target.dataset.f;
-    if (f === 'bank' || f === 'bill') {
-      e.target.value = e.target.value.replace(/[^\d]/g, '').slice(0, 7);
-      form[f] = e.target.value;
-      updateResult();
+    const top = `<div class="top"><h1>對帳</h1><button class="link green" data-action="start">${period.checkDraft ? '繼續對帳' : '開始對帳'}</button></div>`;
+    if (!checks.length) {
+      el.innerHTML = `<div class="page">${top}<p class="muted" style="margin-top:16px">主帳戶減掉卡費，看看實際還有多少。</p><p class="muted">只是參考，不用對到剛好，也不用找出差在哪裡。</p><button class="btn primary" data-action="start" style="margin-top:16px">${period.checkDraft ? '繼續對帳' : '開始對帳'}</button></div>`;
+      return;
     }
-  });
-  el.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && e.target.matches('input')) e.target.blur();
-  });
-
+    const c = checks[0];
+    const points = checkSeries(data);
+    const more = compareChecks(data);
+    const shown = selected === null ? null : points[selected];
+    const latest = { bank: c.bank, actual: c.actual };
+    const now = shown || latest;
+    const val = (n) => (n === null ? '沒有對帳' : formatAmount(n));
+    el.innerHTML = `
+    <div class="page">${top}
+      <div class="muted" style="margin-top:12px;font-size:15px">${shortDate(c.date)} 對帳，實際還有</div>
+      <div class="n big mid ${c.actual < 0 ? 'red' : 'green'}">${formatAmount(c.actual)}</div>
+      ${needHtml(c.need, c.diff)}
+      <div class="between" style="margin-top:28px"><span>帳戶存款</span>${more === null ? '' : `<span class="${more < 0 ? 'amber' : 'green'}" style="font-size:14px">${more === 0 ? '跟上期一樣' : `比上期${more > 0 ? '多' : '少'} ${money(Math.abs(more))}`}</span>`}</div>
+      ${savingsChart(points, selected)}
+      <div class="key">${shown ? `<span class="muted">${shown.label}</span>` : ''}<span><i style="background:var(--muted)"></i>主帳戶 <span class="n">${val(now.bank)}</span></span><span><i style="background:var(--green)"></i>實際還有 <span class="n">${val(now.actual)}</span></span></div>
+      <details><summary>用表格看</summary><table><thead><tr><th>期</th><th>主帳戶</th><th>實際還有</th></tr></thead><tbody>${[...points].reverse().map((p) => `<tr><td>${shortDate(p.startDate)} 起</td><td class="n">${val(p.bank)}</td><td class="n">${val(p.actual)}</td></tr>`).join('')}</tbody></table></details>
+      <div class="list" style="margin-top:20px">${checks.map((x, i) => `<button class="row" data-action="detail" data-i="${i}"><span class="muted n">${shortDate(x.date)}</span><span class="n">${formatAmount(x.actual)} ›</span></button>`).join('')}</div>
+    </div>`;
+  };
   el.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
-    const action = btn.dataset.action;
-    if (action === 'later') {
-      ctx.go(editMode ? 'debt' : 'home');
-    } else if (action === 'paid') {
-      const id = btn.dataset.id;
-      if (form.paid.has(id)) form.paid.delete(id); else form.paid.add(id);
-      btn.setAttribute('aria-pressed', String(form.paid.has(id)));
-      updateResult();
-    } else if (action === 'salary') {
-      openSalarySheet();
-    } else if (action === 'done') {
-      finish();
+    const i = Number(btn.dataset.i);
+    if (btn.dataset.action === 'start') ctx.go('check-form');
+    else if (btn.dataset.action === 'point') { selected = selected === i ? null : i; draw(); } else openDetail(checks[i]);
+  });
+  draw();
+}
+
+// 過去的紀錄：只能看
+function openDetail(c) {
+  const line = (name, value) => `<div class="row"><span>${name}</span>${value}</div>`;
+  openSheet({
+    title: `${c.date.replaceAll('-', '/')} 對帳`,
+    closeLabel: '關閉',
+    html: () => `<div class="list" style="margin-top:8px">
+      ${c.cards.map((x) => line(`${escapeHtml(x.name)} <span class="sub">${x.none ? '這期沒刷' : (x.amount === null ? '沒填' : (x.paid ? '已扣款' : ''))}</span>`, x.amount === null ? '<span class="muted">—</span>' : money(x.amount))).join('')}
+      ${line('出帳後又刷的', money(c.after))}${line('卡費合計', money(c.cardTotal))}${line('主帳戶餘額', money(c.bank))}${line('實際還有', money(c.actual, 'strong'))}
+    </div>${needHtml(c.need, c.diff)}`,
+  });
+}
+
+// ───────────── 填對帳（草稿，改了就自動存） ─────────────
+
+const loadDraft = (data) => {
+  const p = currentPeriod(data);
+  return p.checkDraft ? syncDraft(p.checkDraft, data.settings.cards) : makeDraft(data.settings.cards, p.checks[p.checks.length - 1]);
+};
+
+export function renderCheckForm(el, ctx) {
+  if (!currentPeriod(ctx.getData())) { ctx.go('check'); return; }
+  let draft = loadDraft(ctx.getData());
+  const store = () => ctx.commit((d) => { currentPeriod(d).checkDraft = draft; });
+  const result = () => checkResult(draft, currentView(ctx.getData(), ctx.today).need);
+  const value = (n) => (n === null ? '' : n);
+  const tagHtml = (c, i) => {
+    const filled = c.amount !== null;
+    const on = filled ? c.paid : c.none;
+    return `<button data-action="tag" data-i="${i}" aria-pressed="${on}">${on ? '✓ ' : ''}${filled ? '已扣款' : '這期沒刷'}</button>`;
+  };
+  const resultHtml = (r) => {
+    if (r.actual === null) return '<p class="hint" style="margin-top:22px">填了主帳戶餘額，就會算出實際還有多少。</p>';
+    return `<div class="muted" style="margin-top:22px;font-size:15px">實際還有${r.pending ? `<span class="amber">（暫時，還有 ${r.pending} 張沒填）</span>` : ''}</div>
+      <div class="n big mid ${r.actual < 0 ? 'red' : 'green'}">${formatAmount(r.actual)}</div>${needHtml(r.need, r.diff)}`;
+  };
+  // 差 1,000 以上，或這期已經調過，才出現「調整計畫」；不按也能完成
+  const canAdjust = (r) => r.actual !== null && (r.diff <= -1000 || Object.values(currentPeriod(ctx.getData()).cuts).some((n) => n > 0));
+  const bottomHtml = (r) => `${canAdjust(r) ? '<button class="link center" data-action="fill">調整計畫</button>' : ''}<button class="btn primary" data-action="done" ${r.actual === null ? 'disabled' : ''}>完成</button>`;
+  const live = () => {
+    const r = result();
+    el.querySelector('#sum').textContent = formatAmount(r.cardTotal);
+    el.querySelector('#result').innerHTML = resultHtml(r);
+    el.querySelector('.bottom').innerHTML = bottomHtml(r);
+  };
+  const draw = () => {
+    const r = result();
+    el.innerHTML = `
+    <div class="page full">
+      <div class="top"><h1>對帳</h1><button class="link" data-action="later">先存著</button></div>
+      <div class="list-head" style="margin-top:8px"><span>這次的帳單，出來一張填一張</span><span class="n" id="sum">${formatAmount(r.cardTotal)}</span></div>
+      <div class="list">${draft.cards.map((c, i) => `<div class="card-row"><span>${escapeHtml(c.name)}</span><span data-tag="${i}">${tagHtml(c, i)}</span><input type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" data-card="${i}" value="${value(c.amount)}" placeholder="還沒填" aria-label="${escapeHtml(c.name)}帳單金額"></div>`).join('')}</div>
+      <button class="link green" data-action="cards">＋ 新增信用卡</button>
+      <div class="list">
+        <label class="card-row"><span>出帳後又刷的 <span class="sub">選填</span></span><input type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" data-f="after" value="${value(draft.after)}"></label>
+        <label class="card-row"><span>主帳戶餘額</span><input type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" data-f="bank" value="${value(draft.bank)}"></label>
+      </div>
+      <div id="result">${resultHtml(r)}</div>
+      <div class="bottom">${bottomHtml(r)}</div>
+    </div>`;
+  };
+
+  blurOnEnter(el);
+  el.addEventListener('input', (e) => {
+    const { card, f } = e.target.dataset;
+    e.target.value = digits(e.target.value);
+    const n = e.target.value === '' ? null : Number(e.target.value);
+    if (card !== undefined) {
+      const c = draft.cards[card];
+      c.amount = n;
+      if (n === null) c.paid = false; else c.none = false;
+      el.querySelector(`[data-tag="${card}"]`).innerHTML = tagHtml(c, card);
+    } else draft[f] = n;
+    store();
+    live();
+  });
+  el.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const { action, i } = btn.dataset;
+    if (action === 'tag') {
+      const c = draft.cards[i];
+      if (c.amount === null) c.none = !c.none; else c.paid = !c.paid;
+      store();
+      draw();
+    } else if (action === 'cards') {
+      openCards(ctx, () => { draft = syncDraft(draft, ctx.getData().settings.cards); if (currentPeriod(ctx.getData()).checkDraft) store(); draw(); });
+    } else if (action === 'later') ctx.go('check');
+    else if (action === 'fill') { store(); ctx.go('fill'); } else if (action === 'done') {
+      ctx.replace(finishCheck(ctx.getData(), draft, ctx.today, newId()));
+      toast('對帳完成');
+      ctx.go('check');
     }
   });
+  draw();
+}
 
-  // 薪水月份和這次的實際薪水
-  function openSalarySheet() {
-    const thisMonth = monthOf(ctx.today);
-    const months = [];
-    for (let i = -3; i <= 1; i += 1) {
-      const m = addMonths(thisMonth, i);
-      if (canUseSalaryMonth(m, used, reuse) || m === form.salaryMonth) months.push(m);
+// ───────────── 調整計畫（可以不用） ─────────────
+
+export function renderFill(el, ctx) {
+  const period = currentPeriod(ctx.getData());
+  if (!period || !period.checkDraft || period.checkDraft.bank === null) { ctx.go('check-form'); return; }
+  const draft = loadDraft(ctx.getData());
+  const trial = JSON.parse(JSON.stringify(ctx.getData()));   // 按「完成」才存，按「返回」就不改
+  const { cuts } = currentPeriod(trial);
+
+  const draw = () => {
+    const v = currentView(trial, ctx.today);
+    const r = checkResult(draft, v.need);
+    const short = Math.max(0, -r.diff);
+    const showDay = v.daysLeft > 0 && !activeTrip(trial);
+    el.innerHTML = `
+    <div class="page full">
+      <div class="top"><h1>調整計畫</h1><button class="link" data-action="back">返回</button></div>
+      <div class="muted" style="margin-top:16px">${short ? '比計畫少' : '補平了'}</div>
+      <div class="n big mid ${short ? 'amber' : 'green'}" style="font-size:64px">${formatAmount(short)}</div>
+      <p class="hint" style="min-height:40px">${short ? '選幾項這期少用一點。不補也可以。' : '這期照計畫花，就不會用到下次的薪水。'}</p>
+      <div class="list">${cutRows(trial, ctx.today).map((x) => `
+        <div class="row" style="min-height:76px"><span><span style="font-size:17px">${escapeHtml(x.name)}</span><br><span class="n hint">${formatAmount(x.from)} → ${formatAmount(x.to)}</span></span>
+          <span class="stepper"><button data-action="step" data-key="${x.key}" data-dir="-1" aria-label="${escapeHtml(x.name)}少調 1,000" ${x.cut === 0 ? 'disabled' : ''}>−</button><span class="n">${formatAmount(x.cut)}</span><button data-action="step" data-key="${x.key}" data-dir="1" aria-label="${escapeHtml(x.name)}多調 1,000" ${short === 0 || x.to <= 0 ? 'disabled' : ''}>＋</button></span></div>`).join('')}</div>
+      <div class="bottom sticky">
+        ${showDay ? `<div class="between" style="margin-bottom:14px"><span class="muted">調整後每天能花</span><span class="n strong green" style="font-size:28px">${formatAmount(v.quota)}</span></div>` : ''}
+        <button class="btn primary" data-action="done">完成</button>
+      </div>
+    </div>`;
+  };
+  el.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const { action, key, dir } = btn.dataset;
+    if (action === 'back') ctx.go('check-form');
+    else if (action === 'step') {
+      const n = stepCut(trial, ctx.today, key, Number(dir), checkResult(draft, 0).actual);
+      if (n > 0) cuts[key] = n; else delete cuts[key];
+      draw();
+    } else if (action === 'done') {
+      ctx.replace(finishCheck(trial, draft, ctx.today, newId()));
+      toast('對帳完成');
+      ctx.go('check');
     }
-    openSheet({
-      title: '這次的薪水',
-      html: () => `
-        <label class="field"><span class="field-label">實際薪水</span>${amountInputHtml('data-f="salary"', form.salary)}</label>
-        <div class="field"><span class="field-label">薪水月份</span>
-          ${editMode ? `<p class="muted">${form.salaryMonth}（重新編輯時不能改）</p>` : `<div class="chips">
-            ${months.map((m) => `<button class="chip" data-action="month" data-m="${m}" aria-pressed="${m === form.salaryMonth}">${Number(m.slice(5))} 月</button>`).join('')}
-          </div>
-          <p class="hint">已經對過帳的月份不能再選${reuse ? '（出差回來時，同一個月份可以再開一期）' : ''}。預計下次對帳日：${checkDates(form.salaryMonth, data.settings.checkDay).next}</p>`}
-        </div>`,
-      onChange: (input, sheet) => {
-        if (input.dataset.f !== 'salary') return;
-        const n = readAmount(input, form.salary);
-        if (n === null) return;
-        form.salary = n;
-        sheet.rerender();
-      },
-      onClick: (b, sheet) => {
-        if (b.dataset.action !== 'month') return;
-        form.salaryMonth = b.dataset.m;
-        sheet.rerender();
-      },
-      onClose: () => {
-        // 薪水月份改了，勾選清單可能不同（晚對帳時會加入訂閱和分期）
-        const keep = new Set(paidOptions().items.map((x) => x.id));
-        form.paid = new Set([...form.paid].filter((id) => keep.has(id)));
-        draw();
-      },
-    });
-  }
-
-  function finish() {
-    const { r, ids, paidAmount, bank, bill } = compute();
-    if (bank === null) { toast('請填戶頭餘額', 'error'); return; }
-    if (bill === null) { toast('帳單金額要是 0 以上的整數', 'error'); return; }
-    if (!r.ok) { toast('這個薪水月份的對帳日已經過了，請改選下一個月份', 'error'); return; }
-    if (!editMode && !canUseSalaryMonth(form.salaryMonth, used, reuse)) { toast('這個薪水月份已經對過帳了', 'error'); return; }
-
-    const check = { bank, bill, paidIds: ids, paidAmount, have: r.have, target: r.target, debt: r.debt, saved: r.saved, N: r.N, D: r.D };
-    const salary = form.salary === data.settings.defaultSalary ? null : form.salary;
-
-    if (editMode) {
-      ctx.commit((d) => {
-        const p = d.periods[d.periods.length - 1];
-        p.salary = salary;
-        p.check = check;
-        if (r.debt === 0) d.settings.payback = null;
-      });
-      toast('已更新對帳');
-    } else {
-      ctx.commit((d) => {
-        // 結束上一期：存下當時的計畫（4.5）
-        if (d.periods.length > 0) {
-          const idx = d.periods.length - 1;
-          d.periods[idx].plan = planSnapshot(d, idx);
-        }
-        d.periods.push({
-          id: newId(),
-          salaryMonth: form.salaryMonth,
-          checkAt: ctx.nowIso(),
-          checkDate,
-          nextCheckDate: r.next,
-          salary,
-          extraIncome: [],
-          check,
-          paused: false,
-          plan: null,
-        });
-        // 預支歸零時，每期補回重設為全額
-        if (r.debt === 0) d.settings.payback = null;
-      });
-      toast('對帳完成，新的一期明天開始');
-    }
-    ctx.go('debt');
-  }
-
+  });
   draw();
 }

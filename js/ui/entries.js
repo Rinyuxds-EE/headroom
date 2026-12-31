@@ -1,140 +1,78 @@
-// 明細頁（SPEC 7、3.3、第 6 節）：用 ‹ › 切換期，標題顯示起訖日；第一期之前可以看「舊版記帳」（只能看）
+// 明細（SPEC 3.5，設計圖 3）
 
-import {
-  formatAmount, groupByDay, entriesOfPeriod, periodCanSpend, periodRange, shortDate, weekdayLabel, monthOf,
-} from '../calc.js';
-import { escapeHtml, toast } from './dom.js';
+import { periodView, breakdown, groupByDay, periodEnd, periodIndexOf, shortDate, weekdayLabel, formatAmount } from '../calc.js';
+import { donutSvg, colorOf } from '../donut.js';
+import { escapeHtml, money, chips, toast } from './dom.js';
 
-// 切換分頁再回來時保留看的期；null = 目前這一期，'legacy' = 舊版記帳
-const view = { index: null };
+const view = { index: null, mode: 'daily', focus: null };   // index = null 是目前這一期
 
-export function renderEntries(root, ctx) {
-  const el = document.createElement('div');
-  root.replaceChildren(el);
-  const draw = () => { el.innerHTML = pageHtml(ctx); };
-
-  el.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-action]');
-    if (!btn) return;
-    const data = ctx.getData();
-    const last = data.periods.length - 1;
-    const cur = view.index === null ? last : view.index;
-    if (btn.dataset.action === 'prev') {
-      if (cur === 'legacy') return;
-      if (cur > 0) view.index = cur - 1;
-      else if (data.legacy && data.legacy.entries.length) view.index = 'legacy';
-      else { toast('已經是第一期'); return; }
-      draw();
-    } else if (btn.dataset.action === 'next') {
-      if (cur === 'legacy') view.index = data.periods.length ? 0 : 'legacy';
-      else if (cur < last) view.index = cur + 1 === last ? null : cur + 1;
-      else { toast('已經是這一期'); return; }
-      draw();
-    } else if (btn.dataset.action === 'edit') {
-      const entry = data.entries.find((x) => x.id === btn.dataset.id);
-      if (entry) ctx.openAdd(entry);
-    }
-  });
-  draw();
+// 從首頁「已經付了」點過來：切到那一筆所在的期，並標示出來
+export function focusEntry(id) {
+  view.index = null;
+  view.focus = id;
 }
 
-function dayLabel(date, today) {
-  if (date === today) return `今天 ${shortDate(date)}`;
-  return `週${weekdayLabel(date)} ${shortDate(date)}`;
-}
-
-function entryNote(e) {
-  if (e.note) return escapeHtml(e.note);
-  return e.isDate ? '約會' : '<span class="faint">沒有備註</span>';
-}
-
-function pageHtml(ctx) {
+export function renderEntries(el, ctx) {
   const data = ctx.getData();
   const last = data.periods.length - 1;
-  const hasLegacy = !!(data.legacy && data.legacy.entries.length);
-  if (view.index !== null && view.index !== 'legacy' && view.index > last) view.index = null;
-  if (view.index === 'legacy' && !hasLegacy) view.index = null;
-
-  if (last < 0 && !hasLegacy) {
-    return `<div class="page"><div class="top"><h1>明細</h1></div>
-      <p class="empty">做完第一次對帳才開始記帳。</p></div>`;
+  if (last < 0) {
+    el.innerHTML = '<div class="page"><div class="top"><h1>明細</h1></div><p class="empty">開始第一期後才有記帳。</p></div>';
+    return;
   }
-  if (view.index === 'legacy' || last < 0) return legacyHtml(data, last >= 0);
+  if (view.focus) {
+    const entry = data.entries.find((e) => e.id === view.focus);
+    if (entry) view.index = periodIndexOf(entry.date, data.periods);
+  }
+  if (view.index !== null && view.index >= last) view.index = null;
+  const index = () => (view.index === null ? last : view.index);
+  const draw = () => { el.innerHTML = pageHtml(data, index(), last, ctx.today); };
 
-  const index = view.index === null ? last : view.index;
-  const period = data.periods[index];
-  const range = periodRange(period);
-  const entries = entriesOfPeriod(data.entries, data.periods, index);
-  const spent = entries.reduce((s, e) => s + e.amount, 0);
-  const canSpend = periodCanSpend(data, index).canSpend;
-  const canPrev = index > 0 || hasLegacy;
-  const groups = groupByDay(entries);
-
-  return `
-  <div class="page">
-    <div class="top"><h1>明細</h1>
-      <div class="period-nav">
-        <button data-action="prev" aria-label="上一期" aria-disabled="${!canPrev}">‹</button>
-        <span class="n">${shortDate(range.start)}–${shortDate(range.end)}</span>
-        <button data-action="next" aria-label="下一期" aria-disabled="${index === last}">›</button>
-      </div>
-    </div>
-    <div class="sum-head">
-      <div><div class="label">這期已花</div><div class="n" style="font-size:32px;font-weight:600;margin-top:2px">${formatAmount(spent)}</div></div>
-      <div style="text-align:right"><div class="label">這期可花</div><div class="n muted" style="font-size:20px;margin-top:2px">${formatAmount(canSpend)}</div></div>
-    </div>
-    ${groups.length === 0 ? '<p class="empty">這期還沒有記帳，按下面的＋記一筆。</p>' : groups.map((g) => `
-      <div class="day">
-        <div class="day-head"><span>${dayLabel(g.date, ctx.today)}</span><span class="n">${formatAmount(g.total)}</span></div>
-        ${g.entries.map((e) => `
-          <button class="entry" data-action="edit" data-id="${escapeHtml(e.id)}">
-            <span class="note">${e.isDate ? '<span class="pink-dot" aria-label="約會"></span>' : ''}${entryNote(e)}</span>
-            <span class="n">${formatAmount(e.amount)}</span>
-          </button>`).join('')}
-      </div>`).join('')}
-  </div>`;
+  el.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action], [data-pick]');
+    if (!btn) return;
+    if (btn.dataset.pick) { view.mode = btn.dataset.v; draw(); return; }
+    const { action, id } = btn.dataset;
+    if (action === 'edit') { ctx.openAdd({ entry: data.entries.find((x) => x.id === id) }); return; }
+    const next = index() + (action === 'prev' ? -1 : 1);
+    if (next < 0) toast('已經是第一期');
+    else if (next > last) toast('已經是目前這一期');
+    else { view.index = next === last ? null : next; draw(); }
+  });
+  draw();
+  if (view.focus) {
+    const row = el.querySelector(`[data-id="${CSS.escape(view.focus)}"]`);
+    view.focus = null;
+    if (row) { row.classList.add('flash'); row.scrollIntoView({ block: 'center' }); }
+  }
 }
 
-// 舊版記帳（只能看，不能改）：依月份分組，顯示日期、備註、金額、舊類別名稱
-function legacyHtml(data, hasPeriods) {
-  const legacy = data.legacy;
-  const catName = (e) => {
-    if (e.kind === 'living') return '生活費';
-    if (e.kind === 'flex') return '彈性';
-    const c = legacy.categories.find((x) => x.id === e.categoryId);
-    return c ? c.name : '未知類別';
+function pageHtml(data, index, last, today) {
+  const v = periodView(data, index, today);
+  const { tags } = data.settings;
+  const b = breakdown(v, tags, view.mode);
+  const itemOf = (id) => v.items.find((i) => i.id === id);
+  // 一筆記帳的名稱和來源
+  const describe = (e) => {
+    if (e.source === 'item') {
+      const it = itemOf(e.itemId);
+      return { name: it.name, from: it.group === 'sub' ? '訂閱' : it.name };
+    }
+    const tag = tags[e.tag] ?? '';
+    return { name: tag, from: e.source === 'savings' ? '存款' : tag };
   };
-  const byMonth = new Map();
-  [...legacy.entries]
-    .sort((a, b) => (a.date === b.date ? ((a.createdAt || '') < (b.createdAt || '') ? 1 : -1) : (a.date < b.date ? 1 : -1)))
-    .forEach((e) => {
-      const m = monthOf(e.date);
-      if (!byMonth.has(m)) byMonth.set(m, []);
-      byMonth.get(m).push(e);
-    });
-  const total = legacy.entries.reduce((s, e) => s + e.amount, 0);
-
+  const row = (e) => {
+    const { name, from } = describe(e);
+    return `<button class="row" data-action="edit" data-id="${e.id}" style="border-bottom:0"><span style="flex:1">${escapeHtml(e.note || name)}</span>${!e.note && from === name ? '' : `<span class="sub">${escapeHtml(from)}</span>`}<span class="n" style="min-width:56px;text-align:right">${formatAmount(e.amount)}</span></button>`;
+  };
   return `
   <div class="page">
-    <div class="top"><h1>明細</h1>
-      <div class="period-nav">
-        <button data-action="prev" aria-label="上一期" aria-disabled="true">‹</button>
-        <span>舊版記帳</span>
-        <button data-action="next" aria-label="下一期" aria-disabled="${!hasPeriods}">›</button>
-      </div>
-    </div>
-    <div class="sum-head">
-      <div><div class="label">舊版記帳合計（${legacy.entries.length} 筆）</div><div class="n" style="font-size:32px;font-weight:600;margin-top:2px">${formatAmount(total)}</div></div>
-    </div>
-    <p class="hint" style="margin-top:-8px">升級前記的帳，只能看、不能改，也不參與任何計算。</p>
-    ${[...byMonth.entries()].map(([m, list]) => `
-      <div class="day">
-        <div class="day-head"><span>${Number(m.slice(0, 4))} 年 ${Number(m.slice(5))} 月</span><span class="n">${formatAmount(list.reduce((s, e) => s + e.amount, 0))}</span></div>
-        ${list.map((e) => `
-          <div class="entry readonly">
-            <span class="note"><span class="n faint">${shortDate(e.date)}</span>${e.note ? escapeHtml(e.note) : ''}<span class="faint">${escapeHtml(catName(e))}</span></span>
-            <span class="n">${formatAmount(e.amount)}</span>
-          </div>`).join('')}
-      </div>`).join('')}
+    <div class="top"><h1>明細</h1><div class="period-nav"><button data-action="prev" aria-label="上一期" aria-disabled="${index === 0}">‹</button><span class="n">${shortDate(v.period.startDate)}–${shortDate(periodEnd(v.period))}</span><button data-action="next" aria-label="下一期" aria-disabled="${index === last}">›</button></div></div>
+    <div class="grid2" style="margin-top:8px">${chips('mode', [['daily', '只看日常'], ['all', '全部']], view.mode)}</div>
+    ${b.total === 0 ? '<p class="empty">這期還沒有花費</p>' : `
+    <div class="donut">
+      <div class="donut-ring">${donutSvg(b.parts, `花費比率：${b.parts.map((p) => `${escapeHtml(p.name)} ${p.percent}%`).join('、')}`)}<div><span class="sub">花了</span><span class="n strong" style="font-size:20px">${formatAmount(b.total)}</span></div></div>
+      <div class="legend">${b.parts.map((p) => `<div><i style="background:${colorOf(p.colorIndex)}"></i><span class="name">${escapeHtml(p.name)}</span><span class="n muted">${p.percent}%</span><span class="n amt">${formatAmount(p.amount)}</span></div>`).join('')}</div>
+    </div>`}
+    ${groupByDay(v.entries).map((g) => `<div class="list-head" style="margin-top:12px;font-size:13px;border-bottom:1px solid var(--border)"><span>${g.date === today ? '今天' : `週${weekdayLabel(g.date)}`} ${shortDate(g.date)}</span>${money(g.total)}</div>${g.entries.map(row).join('')}`).join('')}
   </div>`;
 }
