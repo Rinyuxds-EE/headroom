@@ -66,11 +66,10 @@ function remindersHtml(r, data) {
   return out.join('');
 }
 
-// 結算提醒（SPEC 4.6）：點項目 = 記一筆；連結不同時，按鈕加上項目名稱才分得出來
+// 結算提醒（SPEC 4.6）：點項目 = 記一筆，日期由 calc.js 決定
 function settleHtml(s) {
   return `<div class="notice settle"><div class="settle-title">該結算 ${s.month} 月了</div>
-    ${s.items.map((i) => `<div class="settle-row"><button data-action="pay" data-id="${i.id}" data-date="${s.date || ''}">${escapeHtml(i.name)} ›</button><button class="skip" data-action="skip-settle" data-id="${i.id}" aria-label="${escapeHtml(i.name)}這期不用">這期不用</button></div>`).join('')}
-    ${s.links.map((l) => `<a href="${escapeHtml(l.url)}" target="_blank" rel="noopener noreferrer">打開結算表${s.links.length > 1 ? `（${escapeHtml(l.name)}）` : ''}</a>`).join('')}</div>`;
+    ${s.items.map((i) => `<div class="settle-row"><button data-action="pay" data-id="${i.id}" data-date="${s.date}">${escapeHtml(i.name)} ›</button><button class="skip" data-action="skip-settle" data-id="${i.id}" aria-label="${escapeHtml(i.name)}這期不用">這期不用</button></div>`).join('')}</div>`;
 }
 
 // 先留起來還沒付、已經付了。點一列 = 記帳；點已經付的 = 看那一筆

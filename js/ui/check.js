@@ -116,7 +116,7 @@ export function renderCheckForm(el, ctx) {
       <button class="link green" data-action="cards">＋ 新增信用卡</button>
       <div class="list">
         <label class="card-row"><span>出帳後又刷的 <span class="sub">選填</span></span><input type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" data-f="after" value="${value(draft.after)}"></label>
-        <label class="card-row"><span>主帳戶餘額</span><input type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" data-f="bank" value="${value(draft.bank)}"></label>
+        <label class="card-row"><span>主帳戶餘額<br><span class="sub">填戶頭現在的總餘額</span></span><input type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" data-f="bank" value="${value(draft.bank)}"></label>
       </div>
       <div id="result">${resultHtml(r)}</div>
       <div class="bottom">${bottomHtml(r)}</div>

@@ -82,18 +82,6 @@ export function formatAmount(n) {
   return String(n).replace('-', '−').replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
-// 使用者貼的網址：沒有寫 http 的補上 https://；空的回傳空字串；不是 http、https 的網址回傳 null
-export function cleanUrl(text) {
-  const s = String(text || '').trim();
-  if (!s) return '';
-  try {
-    const u = new URL(/^[a-z][a-z0-9+.-]*:/i.test(s) ? s : `https://${s}`);
-    return ['http:', 'https:'].includes(u.protocol) && u.hostname.includes('.') ? u.href : null;
-  } catch (err) {
-    return null;
-  }
-}
-
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const sumBy = (list, fn) => list.reduce((s, x) => s + fn(x), 0);
 
@@ -340,6 +328,13 @@ export function settleStart(nextPayDate) {
   return before > first ? before : first;
 }
 
+// 從哪天開始的記帳算處理完：就是提醒開始那天。領薪日是 1 號時，提醒從領薪日才開始，
+// 但記帳會帶入前一天（這期最後一天），所以前一天的也要算
+function settledFrom(payDate) {
+  const [start, last] = [settleStart(payDate), addDays(payDate, -1)];
+  return start < last ? start : last;
+}
+
 // 目前這一期開了提醒、還沒處理的項目：from（含）之後有記帳就算處理完；這期按過「這期不用」的不算
 function pendingSettle(data, from) {
   const index = data.periods.length - 1;
@@ -348,31 +343,25 @@ function pendingSettle(data, from) {
     .filter((i) => i.settleRemind === true && canSettle(i) && isItemActive(i, data.periods, index) && !skipped.includes(i.id)
       && !data.entries.some((e) => e.source === 'item' && e.itemId === i.id && e.date >= from))
     .sort(byOrder)
-    .map((i) => ({ id: i.id, name: i.name, url: cleanUrl(i.settleUrl) || '' }));
+    .map((i) => ({ id: i.id, name: i.name }));
 }
 
 // 首頁的結算提醒；不用提醒時是 null
-// month：這一期開始日的月份。links：相同的連結只留一個。
-// date：過了領薪日還沒開始新的一期時，記帳先帶入這期最後一天（不然會跑到新的一期）；其他是 null，用今天
+// month：這一期開始日的月份
+// date：記帳預設的日期。到了領薪日還沒開始新的一期時，是這期最後一天（不然會跑到新的一期）；其他是今天
 export function settleReminder(data, today) {
   const period = data.periods[data.periods.length - 1];
   if (!period) return null;
-  const from = settleStart(period.nextPayDate);
-  const items = today >= from ? pendingSettle(data, from) : [];
+  const items = today >= settleStart(period.nextPayDate) ? pendingSettle(data, settledFrom(period.nextPayDate)) : [];
   if (!items.length) return null;
-  const end = periodEnd(period);
-  return {
-    month: Number(period.startDate.slice(5, 7)), items,
-    links: items.filter((i, n) => i.url && items.findIndex((x) => x.url === i.url) === n).map((i) => ({ url: i.url, name: i.name })),
-    date: today > end && end >= from ? end : null,
-  };
+  return { month: Number(period.startDate.slice(5, 7)), items, date: today >= period.nextPayDate ? periodEnd(period) : today };
 }
 
 // 「薪水進來」時還沒處理的結算（假設新的一期從 startDate 開始）。提早領薪時，開始日也跟著提早
 export function closingSettle(data, startDate) {
   const period = data.periods[data.periods.length - 1];
   if (!period) return [];
-  const [a, b] = [settleStart(period.nextPayDate), settleStart(startDate)];
+  const [a, b] = [settledFrom(period.nextPayDate), settledFrom(startDate)];
   return pendingSettle(data, a < b ? a : b);
 }
 

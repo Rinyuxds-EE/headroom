@@ -247,12 +247,11 @@ select.input {
 .notice button:first-child { flex: 1; padding: 8px 12px; }
 .notice .close { width: 44px; color: var(--muted); text-align: center; }
 
-/* 結算提醒：標題、每個項目一列、結算表連結 */
+/* 結算提醒：標題、每個項目一列 */
 .notice.settle { display: block; padding: 10px 0 4px; }
 .settle-title { padding: 0 12px; font-size: 15px; font-weight: 600; }
 .settle-row { display: flex; align-items: stretch; }
 .notice .skip { flex: none; padding: 0 12px; color: var(--muted); font-size: 14px; }
-.settle a { display: flex; align-items: center; min-height: 44px; padding: 0 12px; color: var(--green); font-size: 15px; text-decoration: none; }
 
 .step { display: flex; align-items: center; gap: 14px; width: 100%; min-height: 76px; padding: 14px 0; border: 0; border-bottom: 1px solid var(--border); background: transparent; color: var(--text); font-size: 16px; text-align: left; }
 .step i { flex: none; width: 32px; height: 32px; border: 1px solid var(--border); border-radius: 16px; line-height: 30px; text-align: center; font-style: normal; }

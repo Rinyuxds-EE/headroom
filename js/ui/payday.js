@@ -36,7 +36,7 @@ export function renderPayday(el, ctx) {
     el.innerHTML = `
     <div class="page full">
       <div class="top"><h1>薪水進來</h1><button class="link" data-action="cancel">取消</button></div>
-      <label class="field"><span style="color:var(--text);font-size:16px">實際入帳</span>${amountInput('salary', f.salary)}</label>
+      <label class="field"><span style="color:var(--text);font-size:16px">這次入帳的薪水</span>${amountInput('salary', f.salary)}<span class="hint" style="margin:8px 0 0;font-size:14px">只填這次領到的，不是戶頭總額</span></label>
       <div id="extra">${extraHtml()}</div>
       <div class="grid2" style="margin-top:24px">
         <div>哪天進來<div style="margin-top:8px">${dateBox('start', f.start, { min: last ? addDays(last.startDate, 1) : '', max: ctx.today, label: '哪天進來' })}</div></div>
@@ -76,7 +76,7 @@ export function renderPayday(el, ctx) {
     } else if (action === 'cancel') ctx.go('home');
     else if (action === 'start') {
       if (problem()) { toast(problem(), 'error'); return; }
-      if (!f.salary) { toast('請填實際入帳的金額', 'error'); return; }
+      if (!f.salary) { toast('請填這次入帳的薪水', 'error'); return; }
       ctx.replace(startPeriod(data, input(newId())));
       toast('新的一期開始了');
       ctx.go('home');

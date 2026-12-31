@@ -76,9 +76,10 @@ export function validateV3(data) {
   for (const key of ['items', 'installments', 'periods', 'trips', 'entries']) {
     if (!Array.isArray(data[key])) return `${key} 不是陣列`;
   }
+  // v9 的資料可能有結算連結（settleUrl），現在用不到，不檢查
   const itemOk = (i) => isObject(i) && isText(i.id) && isText(i.name) && isAmount(i.amount) && ['plan', 'sub'].includes(i.group)
     && ['period', 'yearly', 'once'].includes(i.cycle) && ['single', 'multi', 'rest', 'auto'].includes(i.mode)
-    && (i.settleRemind === undefined || typeof i.settleRemind === 'boolean') && (i.settleUrl === undefined || isText(i.settleUrl));
+    && (i.settleRemind === undefined || typeof i.settleRemind === 'boolean');
   if (!data.items.every(itemOk)) return '計畫項目格式錯誤';
   if (!data.installments.every((i) => isObject(i) && isText(i.id) && isText(i.name) && isAmount(i.amountPerPeriod) && isInt(i.periods)
     && isMonth(i.firstMonth) && isAmountMap(i.overrides))) return '分期格式錯誤';
