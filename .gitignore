@@ -1,6 +1,16 @@
 # 不公開的檔案（GitHub Pages 的儲存庫是公開的）
 # 規格書和專案說明：有範例金額、支出名稱
 SPEC.md
+SPEC_v1.md
+SPEC_v2.md
+SPEC_v3.md
 CLAUDE.md
 # 測試頁：有範例金額
 tests/
+# 設計稿（只供參考）
+design/
+# 部署用的上傳資料夾（內容是網站檔案的複本）
+upload/
+# 備份檔
+*.json
+!manifest.webmanifest

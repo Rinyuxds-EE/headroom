@@ -1,7 +1,7 @@
 // 對帳頁、填對帳、調整計畫（SPEC 3.6，設計圖 7、8、9）
 
 import {
-  currentView, makeDraft, syncDraft, checkResult, checkVerdict, finishCheck, cutRows, stepCut, checkSeries, compareChecks,
+  currentView, makeDraft, syncDraft, checkResult, checkVerdict, finishCheck, cutRows, stepCut, checkSeries, compareChecks, yearlyPlan,
   activeTrip, shortDate, formatAmount,
 } from '../calc.js';
 import { newId } from '../storage.js';
@@ -36,12 +36,14 @@ export function renderCheck(el, ctx) {
     const shown = selected === null ? null : points[selected];
     const latest = { bank: c.bank, actual: c.actual };
     const now = shown || latest;
+    const yearly = yearlyPlan(data, currentView(data, ctx.today), ctx.today).next12;
     const val = (n) => (n === null ? '沒有對帳' : formatAmount(n));
     el.innerHTML = `
     <div class="page">${top}
       <div class="muted" style="margin-top:12px;font-size:15px">${shortDate(c.date)} 對帳，實際還有</div>
       <div class="n big mid ${c.actual < 0 ? 'red' : 'green'}">${formatAmount(c.actual)}</div>
       ${needHtml(c.need, c.diff)}
+      ${yearly > 0 ? `<div class="sub" style="margin-top:6px">接下來 12 個月要繳年費 ${money(yearly)}</div>` : ''}
       <div class="between" style="margin-top:28px"><span>帳戶存款</span>${more === null ? '' : `<span class="${more < 0 ? 'amber' : 'green'}" style="font-size:14px">${more === 0 ? '跟上期一樣' : `比上期${more > 0 ? '多' : '少'} ${money(Math.abs(more))}`}</span>`}</div>
       ${savingsChart(points, selected)}
       <div class="key">${shown ? `<span class="muted">${shown.label}</span>` : ''}<span><i style="background:var(--muted)"></i>主帳戶 <span class="n">${val(now.bank)}</span></span><span><i style="background:var(--green)"></i>實際還有 <span class="n">${val(now.actual)}</span></span></div>

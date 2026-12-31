@@ -54,7 +54,8 @@ function pageHtml(ctx) {
 }
 
 function remindersHtml(r, data) {
-  const out = r.rest.map((i) => `<div class="notice"><button data-action="pay" data-id="${i.id}" data-amount="${i.remaining}">${escapeHtml(i.name)}還剩 ${money(i.remaining)}，今天匯 ›</button></div>`);
+  const out = r.yearly.map((i) => `<div class="notice"><button data-action="pay" data-id="${i.id}" data-amount="${i.amount}">${Number(i.nextMonth.slice(5))} 月要繳${escapeHtml(i.name)} ${money(i.amount)}，從存款付 ›</button></div>`);
+  r.rest.forEach((i) => out.push(`<div class="notice"><button data-action="pay" data-id="${i.id}" data-amount="${i.remaining}">${escapeHtml(i.name)}還剩 ${money(i.remaining)}，今天匯 ›</button></div>`));
   if (r.check) out.push('<div class="notice"><button data-action="go" data-to="check-form">帳單出來了，可以對帳 ›</button><button class="close" data-action="hide-check" aria-label="這期不再提醒">✕</button></div>');
   if (r.backup) out.push(`<div class="notice"><button data-action="go" data-to="settings">${data.settings.lastBackupAt ? '超過 30 天沒備份了' : '還沒備份過'}，去匯出一份 ›</button></div>`);
   return out.join('');
@@ -66,8 +67,7 @@ function listsHtml(l, v) {
     let note = '';
     if (i.mode === 'multi') note = `共 ${formatAmount(i.available)}`;
     if (i.mode === 'rest') note = `${shortDate(periodEnd(v.period))} 匯剩下的`;
-    if (i.cycle === 'yearly') note = `每年一次，這期留 ${formatAmount(i.available)}`;
-    return `<button class="row ${child ? 'child' : ''}" data-action="pay" data-id="${i.id}" data-amount="${i.mode === 'multi' ? '' : i.shown}"><span>${escapeHtml(i.name)} <span class="sub">${note}</span></span>${money(i.shown)}</button>`;
+    return `<button class="row ${child ? 'child' : ''}" data-action="pay" data-id="${i.id}" data-amount="${i.mode === 'multi' ? '' : i.remaining}"><span>${escapeHtml(i.name)} <span class="sub">${note}</span></span>${money(i.remaining)}</button>`;
   };
   const paidRow = (name, amount, entryId) => `<button class="row dim" data-action="show" data-id="${entryId}"><span><span class="green" style="margin-right:8px">✓</span>${escapeHtml(name)}</span>${money(amount)}</button>`;
   const unpaid = l.unpaidPlan.map((i) => row(i)).join('') + (l.unpaidSubs.length ? `

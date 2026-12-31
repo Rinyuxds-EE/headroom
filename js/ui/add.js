@@ -26,8 +26,9 @@ export function openAdd(ctx, { entry = null, itemId = null, amount = null } = {}
     source: f.source, itemId: f.source === 'item' ? f.item : null, tag: f.source === 'item' ? null : f[f.source],
     overTo: f.source === 'item' ? (f.overTo || defaultOverTo(item)) : null,
   });
-  // 這個日期所屬的那一期的項目
-  const itemsAt = () => previewEntry(data, ctx.today, { ...draft(null), source: 'savings' }, entry ? entry.id : null).before.items;
+  // 這個日期所屬的那一期可以選的項目。自動扣款的不用記帳，不列出來（編輯改成自動扣款之前記的那一筆除外）
+  const itemsAt = () => previewEntry(data, ctx.today, { ...draft(null), source: 'savings' }, entry ? entry.id : null).before.items
+    .filter((i) => !i.auto || (entry && i.id === entry.itemId));
   const compute = () => {
     if (entryDateProblem(f.date, ctx.today, data.periods)) return null;
     const items = itemsAt();
@@ -46,6 +47,8 @@ export function openAdd(ctx, { entry = null, itemId = null, amount = null } = {}
       if (!c.p) return '這一期沒有計畫項目';
       const name = escapeHtml(c.p.item.name);
       if (c.p.over > 0) return `<span class="amber">${name}超過 <span class="n">${formatAmount(c.p.over)}</span>，多的從哪裡付？</span>`;
+      if (c.p.item.auto) return `${name}會自動扣款，這筆不會重複計算`;
+      if (c.p.item.savingsOnly) return `${name}從存款付，不影響今天`;
       if (c.p.item.mode === 'single' && Number(f.amount || 0) > 0) return `${name}記完就算已付，不影響今天`;
       return `${name}還剩 <span class="n">${formatAmount(c.p.item.remaining)}</span>，不影響今天`;
     }

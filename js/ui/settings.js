@@ -70,7 +70,7 @@ function pageHtml(ctx) {
       <li>沒有這次約會就不會花的錢，選約會</li>
       <li>領現金不用記，花掉才記</li>
       <li>家裡的 Google Sheet 結清時記一筆家庭支出，Sheet 裡的每一餐不用記</li>
-      <li>分期和繳卡費不用記</li>
+      <li>分期、自動扣款的項目和繳卡費不用記</li>
     </ul>
 
     ${title('清除所有資料')}

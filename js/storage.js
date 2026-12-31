@@ -36,6 +36,7 @@ export function createDefaultData() {
       tags: ['吃喝', '交通', '購物', '日用', '娛樂', '其他'],
       cards: ['中信 LINE Pay', '國泰 CUBE', '台新玫瑰', '富邦 Costco'].map((name, order) => ({ id: newId(), name, order })),
       lastBackupAt: null,
+      subsAutoPay: true,   // 每期的訂閱已經轉成自動扣款（見 upgradeSubs）
     },
     items: [
       item('孝親', 'rest', 0),
@@ -76,7 +77,7 @@ export function validateV3(data) {
     if (!Array.isArray(data[key])) return `${key} 不是陣列`;
   }
   const itemOk = (i) => isObject(i) && isText(i.id) && isText(i.name) && isAmount(i.amount) && ['plan', 'sub'].includes(i.group)
-    && ['period', 'yearly', 'once'].includes(i.cycle) && ['single', 'multi', 'rest'].includes(i.mode);
+    && ['period', 'yearly', 'once'].includes(i.cycle) && ['single', 'multi', 'rest', 'auto'].includes(i.mode);
   if (!data.items.every(itemOk)) return '計畫項目格式錯誤';
   if (!data.installments.every((i) => isObject(i) && isText(i.id) && isText(i.name) && isAmount(i.amountPerPeriod) && isInt(i.periods)
     && isMonth(i.firstMonth) && isAmountMap(i.overrides))) return '分期格式錯誤';
@@ -88,6 +89,19 @@ export function validateV3(data) {
   if (!data.trips.every((t) => isObject(t) && isDate(t.startDate) && (t.endDate === null || isDate(t.endDate)))) return '出差格式錯誤';
   if (!data.entries.every((e) => isObject(e) && isText(e.id) && isDate(e.date) && isAmount(e.amount) && ['daily', 'item', 'savings'].includes(e.source))) return '記帳格式錯誤';
   return null;
+}
+
+// ───────────── 訂閱轉成自動扣款（version 仍是 3，只轉一次） ─────────────
+
+// 自動扣款推出之前的資料：每期的訂閱改成自動扣款，並記下已經轉過，之後使用者自己改掉的不會再被改回來。
+// 不改原本的物件；每年的訂閱、其他項目、已經結束的期都不動
+function upgradeSubs(data) {
+  if (data.settings.subsAutoPay === true) return data;
+  return {
+    ...data,
+    settings: { ...data.settings, subsAutoPay: true },
+    items: data.items.map((i) => (i.group === 'sub' && i.cycle === 'period' ? { ...i, mode: 'auto' } : i)),
+  };
 }
 
 // ───────────── 讀取 ─────────────
@@ -115,7 +129,7 @@ export function loadData(store) {
   if (!isObject(parsed)) return { status: 'corrupt', raw, error: '資料不是物件' };
   if (parsed.version !== DATA_VERSION) return { status: 'old', raw };
   const problem = validateV3(parsed);
-  return problem ? { status: 'corrupt', raw, error: problem } : { status: 'ok', data: parsed };
+  return problem ? { status: 'corrupt', raw, error: problem } : { status: 'ok', data: upgradeSubs(parsed) };
 }
 
 // ───────────── 寫入 ─────────────
@@ -182,5 +196,5 @@ export function parseBackup(text) {
   }
   if (isObject(parsed) && (parsed.version === 1 || parsed.version === 2)) return { ok: false, error: '這是舊版備份，v3 不能匯入' };
   const problem = validateV3(parsed);
-  return problem ? { ok: false, error: `備份檔格式不正確：${problem}` } : { ok: true, data: parsed };
+  return problem ? { ok: false, error: `備份檔格式不正確：${problem}` } : { ok: true, data: upgradeSubs(parsed) };
 }

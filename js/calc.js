@@ -1,6 +1,6 @@
 // Headroom v3 計算模組（SPEC 第 4 節）
 // 全部是純函式：只看傳進來的參數，不碰畫面、不碰 localStorage、不自己讀現在時間。
-// 金額一律整數；年繳用 round(金額 ÷ 12)，其他除法一律 floor。
+// 金額一律整數，除法一律 floor（比率用四捨五入）。每年的項目不先留錢，繳的時候從存款付。
 
 // ───────────── 日期工具 ─────────────
 
@@ -135,9 +135,14 @@ export function activeTrip(data) {
 
 // ───────────── 計畫項目、分期 ─────────────
 
-// 每期金額：年繳用 round(金額 ÷ 12)
+// 平常每期要留的錢。每年的項目不先留，繳的時候從存款付
 export function itemBase(item) {
-  return item.cycle === 'yearly' ? Math.round(item.amount / 12) : item.amount;
+  return item.cycle === 'yearly' ? 0 : item.amount;
+}
+
+// 自動扣款：只先留錢、不用記帳，做法跟分期一樣。每年的項目不適用
+export function isAutoPay(item) {
+  return item.mode === 'auto' && item.cycle !== 'yearly';
 }
 
 // 項目在第 index 期要不要留錢（只有這期、下期起不再出現）
@@ -184,8 +189,9 @@ function livePlan(data, index, today) {
     .sort(byOrder)
     .map((it) => ({
       id: it.id, group: it.group, name: it.name, amount: it.amount, cycle: it.cycle, dueMonth: it.dueMonth, mode: it.mode,
-      reserved: it.id in overrides ? overrides[it.id] : itemBase(it),
-      cut: cuts[it.id] || 0,
+      // 每年的項目不先留錢，以前設過的「只改這期」「調整計畫」都不算
+      reserved: it.cycle !== 'yearly' && it.id in overrides ? overrides[it.id] : itemBase(it),
+      cut: it.cycle === 'yearly' || isAutoPay(it) ? 0 : cuts[it.id] || 0,
     }));
   const month = monthOf(period ? period.startDate : today);
   const installments = data.installments
@@ -222,6 +228,9 @@ export function periodView(data, index, today) {
   let overDaily = 0;
   const items = plan.items.map((it) => {
     const available = Math.max(0, it.reserved - it.cut);
+    // 每年的項目全部從存款付。改版前結束的期，快照裡有留錢，照當時的算法
+    const savingsOnly = it.cycle === 'yearly' && it.reserved === 0;
+    const auto = isAutoPay(it);
     const own = entries.filter((e) => e.source === 'item' && e.itemId === it.id).sort(compareEntries);
     let paid = 0;
     let over = 0;
@@ -232,15 +241,17 @@ export function periodView(data, index, today) {
       if (part > 0) {
         overByEntry[e.id] = part;
         over += part;
-        if (e.overTo !== 'savings') overDaily += part;
+        if (e.overTo !== 'savings' && !savingsOnly) overDaily += part;
       }
     }
-    const remaining = Math.max(0, available - paid);
-    // 一次付清：有任何一筆就算已付；分次用、期末付剩下的：用完才算
-    const done = it.mode === 'single' ? own.length > 0 : own.length > 0 && remaining === 0;
+    // 自動扣款整期都算全額；改成自動扣款之前記的帳會保留，但不會再扣一次
+    const remaining = auto ? available : Math.max(0, available - paid);
+    // 一次付清：有任何一筆就算已付；分次用、期末付剩下的：用完才算；自動扣款不用付
+    const done = auto ? false : it.mode === 'single' ? own.length > 0 : own.length > 0 && remaining === 0;
     return {
-      ...it, available, paid, over, remaining, done,
+      ...it, savingsOnly, auto, available, paid, over, remaining, done,
       needLeft: it.mode === 'single' && own.length > 0 ? 0 : remaining,   // 對帳「這期還要用」用
+      spent: auto ? available + over : paid,   // 明細圓環用：自動扣款用計畫金額，不管有沒有記帳
       entryIds: own.map((e) => e.id),
     };
   });
@@ -365,7 +376,7 @@ export function entryDateProblem(date, today, periods) {
 }
 
 // 記一筆的即時預覽：把這筆加進去（編輯時先拿掉原本那筆）重算
-// 回傳 { index, before, after, item, over }；over 是這筆讓項目多超過的金額
+// 回傳 { index, before, after, item, over }；over 是這筆讓項目多超過、要問從哪裡付的金額（每年的項目不問，是 0）
 export function previewEntry(data, today, entry, editingId = null) {
   const index = periodIndexOf(entry.date, data.periods);
   const base = { ...data, entries: data.entries.filter((e) => e.id !== editingId) };
@@ -375,7 +386,7 @@ export function previewEntry(data, today, entry, editingId = null) {
   const find = (view) => view.items.find((i) => i.id === entry.itemId) || null;
   const item = entry.source === 'item' ? find(after) : null;
   const was = entry.source === 'item' ? find(before) : null;
-  return { index, before, after, item, over: item ? item.over - (was ? was.over : 0) : 0 };
+  return { index, before, after, item, over: item && !item.savingsOnly ? item.over - (was ? was.over : 0) : 0 };
 }
 
 // 超過時預設從哪裡付：每年一次的項目預設存款，其他預設日常
@@ -387,22 +398,63 @@ export function defaultOverTo(item) {
 
 // 還沒付、已經付了的清單
 export function homeLists(view) {
-  const month = Number(monthOf(view.period.startDate).slice(5));
-  const isYearly = (i) => i.cycle === 'yearly';
-  // 每年的項目只有繳費月份才顯示，而且顯示全額
-  const unpaid = view.items
-    .filter((i) => !i.done && i.remaining > 0 && (!isYearly(i) || i.dueMonth === month))
-    .map((i) => ({ ...i, shown: isYearly(i) ? i.amount : i.remaining }));
+  const unpaid = view.items.filter((i) => !i.auto && !i.done && i.remaining > 0);   // 每年的項目不先留錢，不會在這裡
   const paid = view.items.filter((i) => i.done);
   const unpaidSubs = unpaid.filter((i) => i.group === 'sub');
   return {
     unpaidPlan: unpaid.filter((i) => i.group === 'plan'),
     unpaidSubs,
-    unpaidTotal: sumBy(unpaid, (i) => i.remaining),        // 一律加總「項目還剩」，不用全額
+    unpaidTotal: sumBy(unpaid, (i) => i.remaining),
     subsRemaining: sumBy(unpaidSubs, (i) => i.remaining),
-    paidPlan: paid.filter((i) => i.group === 'plan'),
-    paidSubs: unpaidSubs.length === 0 ? paid.filter((i) => i.group === 'sub') : [],   // 訂閱全部付完才移到「已經付了」
+    paidPlan: paid.filter((i) => i.group === 'plan' || i.cycle === 'yearly'),
+    paidSubs: unpaidSubs.length === 0 ? paid.filter((i) => i.group === 'sub' && i.cycle !== 'yearly') : [],   // 訂閱全部付完才移到「已經付了」
   };
+}
+
+// 每年的項目下次什麼時候繳（SPEC 4.5）：只看月份和記帳，跟期無關
+// 回傳 { nextMonth: "YYYY-MM", remind }。繳費月份 1 號往前 60 天起有任何一筆記帳就算付過；
+// 前 7 天開始提醒，付過就停；一直沒付的話，到繳費月份的下個月底停止，改看下一年
+export function yearlyDue(data, item, today) {
+  const paidSince = (date) => data.entries.some((e) => e.source === 'item' && e.itemId === item.id && e.date >= date);
+  const year = Number(today.slice(0, 4));
+  let month;
+  // 從去年看起（例如 12 月繳，1 月還在提醒）；今年已經付過、連明年的也提前付了，就是後年
+  for (let y = year - 1; y <= year + 2; y += 1) {
+    month = `${y}-${pad2(item.dueMonth)}`;
+    const first = `${month}-01`;
+    const stopped = today >= `${addMonths(month, 2)}-01`;
+    if (!stopped && !paidSince(addDays(first, -60))) return { nextMonth: month, remind: today >= addDays(first, -7) };
+  }
+  return { nextMonth: month, remind: false };
+}
+
+// 每年要繳的（計畫頁、首頁提醒、對帳頁）：依下次繳費月份由近到遠
+// total：一年合計，每一項算一次。next12：接下來 12 個月要繳的，只算下次繳費在 12 個月內的
+// 「下期起不再出現」的不算，除非正在提醒。due：首頁要提醒的（還沒開始第一期時沒有）
+export function yearlyPlan(data, view, today) {
+  const items = view.items.filter((i) => i.cycle === 'yearly')
+    .map((i) => ({ ...i, ...yearlyDue(data, i, today) }))
+    .sort((a, b) => monthDiff(b.nextMonth, a.nextMonth));
+  const ending = (i) => { const raw = data.items.find((x) => x.id === i.id); return !!raw && !!raw.endedAfterPeriodId; };
+  const counted = items.filter((i) => i.remind || !ending(i));
+  const limit = `${Number(today.slice(0, 4)) + 1}${today.slice(4)}`;   // 明年的今天
+  return {
+    items,
+    total: sumBy(counted, (i) => i.amount),
+    next12: sumBy(counted.filter((i) => `${i.nextMonth}-01` <= limit), (i) => i.amount),
+    due: view.period ? items.filter((i) => i.remind && i.amount > 0) : [],
+  };
+}
+
+// 下次繳費的月份怎麼寫：今年（或已經過了）只寫月份，明年加「明年」
+export function dueMonthLabel(nextMonth, today) {
+  const diff = Number(nextMonth.slice(0, 4)) - Number(today.slice(0, 4));
+  return `${diff <= 0 ? '' : (diff === 1 ? '明年 ' : `${nextMonth.slice(0, 4)} 年 `)}${Number(nextMonth.slice(5))} 月`;
+}
+
+// 計畫頁「每天約 X」：日常 ÷ 這期總天數；還沒開始第一期用 30 天
+export function dailyPerDay(view) {
+  return Math.floor(view.daily / (view.totalDays || 30));
 }
 
 // 首頁中間數字的狀態，依序判斷，符合就停
@@ -444,6 +496,7 @@ export function backupReminderDue(lastBackupAt, nowMs, hasEntries) {
 export function homeReminders(data, view, today, nowMs) {
   const period = view.period;
   return {
+    yearly: yearlyPlan(data, view, today).due,
     rest: period && today === periodEnd(period) ? view.items.filter((i) => i.mode === 'rest' && i.remaining > 0) : [],
     check: !!period && period.checks.length === 0 && !period.checkReminderHidden && today >= billDate(period, data.settings.billDay),
     backup: backupReminderDue(data.settings.lastBackupAt, nowMs, data.entries.length > 0),
@@ -461,11 +514,11 @@ export function breakdown(view, tags, mode) {
       name, colorIndex: i, amount: sumBy(view.entries.filter((e) => e.source === 'daily' && e.tag === i), (e) => e.amount),
     }));
   } else {
-    const plan = view.items.filter((i) => i.group === 'plan').map((i) => ({ name: i.name, amount: i.paid }));
+    const plan = view.items.filter((i) => i.group === 'plan').map((i) => ({ name: i.name, amount: i.spent }));
     parts = [
       { name: '日常', amount: view.dailySpent },
       ...plan,
-      { name: '訂閱', amount: sumBy(view.items.filter((i) => i.group === 'sub'), (i) => i.paid) },
+      { name: '訂閱', amount: sumBy(view.items.filter((i) => i.group === 'sub'), (i) => i.spent) },
       { name: '分期', amount: view.installmentsTotal },
       { name: '存款', amount: sumBy(view.entries.filter((e) => e.source === 'savings'), (e) => e.amount) },
     ].map((p, i) => ({ ...p, colorIndex: i }));
@@ -544,14 +597,14 @@ export function finishCheck(data, draft, today, id) {
   return d;
 }
 
-// 調整計畫可以動的列：這期還有剩的項目（學貸、分期除外）和日常；已經調過的一定列出來
+// 調整計畫可以動的列：這期還有剩的項目（學貸、分期、自動扣款除外）和日常；已經調過的一定列出來
 export function cutRows(data, today) {
   const view = currentView(data, today);
   const base = clone(data);
   base.periods[base.periods.length - 1].cuts = {};
   const full = currentView(base, today);
   const rows = view.items
-    .filter((i) => i.cut > 0 || (i.needLeft > 0 && !i.name.includes('學貸')))
+    .filter((i) => i.cut > 0 || (i.needLeft > 0 && !i.auto && !i.name.includes('學貸')))
     .map((i) => ({ key: i.id, name: i.name, cut: i.cut, from: full.items.find((x) => x.id === i.id).remaining, to: i.remaining }));
   rows.push({ key: 'daily', name: '日常', cut: view.cutDaily, from: full.dailyLeft, to: view.dailyLeft });
   return rows;

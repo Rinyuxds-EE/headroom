@@ -1,6 +1,6 @@
 // 出差（SPEC 3.7）：開始、我回來了（補記還沒付的項目）、取消
 
-import { activeTrip, endTrip, cancelTrip, currentView, homeLists, entryDateProblem, defaultOverTo, isValidDate, shortDate } from '../calc.js';
+import { activeTrip, endTrip, cancelTrip, currentView, homeLists, yearlyPlan, entryDateProblem, defaultOverTo, isValidDate, shortDate } from '../calc.js';
 import { newId } from '../storage.js';
 import { escapeHtml, money, dateBox, openSheet, toast } from './dom.js';
 
@@ -38,8 +38,11 @@ function openStart(ctx, after) {
 
 function openReturn(ctx, after) {
   const trip = activeTrip(ctx.getData());
-  const lists = homeLists(currentView(ctx.getData(), ctx.today));
-  const unpaid = [...lists.unpaidPlan, ...lists.unpaidSubs];
+  const view = currentView(ctx.getData(), ctx.today);
+  const lists = homeLists(view);
+  // 還沒付的項目，加上正在提醒的每年項目（全額）
+  const unpaid = [...lists.unpaidPlan, ...lists.unpaidSubs].map((i) => ({ ...i, shown: i.remaining }))
+    .concat(yearlyPlan(ctx.getData(), view, ctx.today).due.map((i) => ({ ...i, shown: i.amount })));
   const f = { end: ctx.today, date: ctx.today, checked: new Set() };
   openSheet({
     title: '我回來了',

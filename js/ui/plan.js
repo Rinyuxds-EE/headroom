@@ -2,13 +2,13 @@
 
 import {
   currentView, isInstallmentFinished, installmentAmount, monthOf, addMonths, hasEntriesIn, itemBase, releaseAmount,
-  activeTrip, addDays, shortDate, parseAmount, formatAmount, isValidDate,
+  activeTrip, yearlyPlan, dueMonthLabel, dailyPerDay, addDays, shortDate, parseAmount, formatAmount, isValidDate,
 } from '../calc.js';
 import { newId } from '../storage.js';
 import { escapeHtml, money, dateLabel, dateBox, chips, amountInput, digits, openSheet, toast } from './dom.js';
 import { openTrip } from './trip.js';
 
-const MODE = { single: '一次付清', multi: '分次用', rest: '期末付剩下的' };
+const MODE = { single: '一次付清', multi: '分次用', rest: '期末付剩下的', auto: '自動扣款' };
 const open = { sub: false, inst: false };   // 訂閱、分期有沒有展開
 
 export function renderPlan(el, ctx) {
@@ -30,12 +30,13 @@ export function renderPlan(el, ctx) {
 }
 
 // 項目名稱下面的小字
-function itemNote(it, period, data) {
+function itemNote(it, period, data, today) {
   const parts = [];
-  if (it.cycle === 'yearly') parts.push(`每年 ${it.dueMonth} 月繳 ${formatAmount(it.amount)}`);
+  const yearly = it.cycle === 'yearly';
+  if (yearly) parts.push(`${dueMonthLabel(it.nextMonth, today)}繳${period && it.remind ? '，還沒繳' : ''}`);
+  else if (it.mode !== 'single') parts.push(MODE[it.mode]);
   if (it.cycle === 'once') parts.push('只有這期');
-  if (it.mode !== 'single') parts.push(MODE[it.mode]);
-  if (period && it.id in period.overrides) parts.push('這期改過');
+  if (!yearly && period && it.id in period.overrides) parts.push('這期改過');
   if (it.cut > 0) parts.push(`對帳時少留 ${formatAmount(it.cut)}`);
   const raw = data.items.find((x) => x.id === it.id);
   if (raw && raw.endedAfterPeriodId) parts.push('下期起不再出現');
@@ -48,11 +49,13 @@ function pageHtml(ctx) {
   const p = v.period;
   const month = monthOf(p ? p.startDate : ctx.today);
   const row = (it, child) => {
-    const note = itemNote(it, p, data);
-    return `<button class="row tall ${child ? 'child' : ''}" data-action="item" data-id="${it.id}"><span>${escapeHtml(it.name)}${note ? `<span class="under">${escapeHtml(note)}</span>` : ''}</span><span class="n">${formatAmount(it.reserved)} ›</span></button>`;
+    const note = itemNote(it, p, data, ctx.today);
+    return `<button class="row tall ${child ? 'child' : ''}" data-action="item" data-id="${it.id}"><span>${escapeHtml(it.name)}${note ? `<span class="under">${escapeHtml(note)}</span>` : ''}</span><span class="n">${formatAmount(it.cycle === 'yearly' ? it.amount : it.reserved)} ›</span></button>`;
   };
-  const plan = v.items.filter((i) => i.group === 'plan');
-  const subs = v.items.filter((i) => i.group === 'sub');
+  const plan = v.items.filter((i) => i.group === 'plan' && i.cycle !== 'yearly');
+  const subs = v.items.filter((i) => i.group === 'sub' && i.cycle !== 'yearly');
+  const yearly = yearlyPlan(data, v, ctx.today);
+  const perDay = dailyPerDay(v);
   const insts = data.installments.filter((i) => !isInstallmentFinished(i, month));
   const group = (key, name, count, note, total, children, add) => `
     <button class="row tall" data-action="toggle" data-key="${key}" aria-expanded="${open[key]}"><span>${name}<span class="under">${count} 項${count ? note : ''}</span></span><span class="n">${formatAmount(total)} ${open[key] ? '⌃' : '⌄'}</span></button>
@@ -76,8 +79,12 @@ function pageHtml(ctx) {
     </div>
     <button class="link green" data-action="add" data-group="plan" style="font-size:16px">＋ 新增項目</button>
     ${v.cutDaily > 0 ? `<div class="row dim" style="border-top:1px solid var(--border)"><span>對帳時從日常少留</span>${money(v.cutDaily)}</div>` : ''}
-    <div class="row" style="border-top:1px solid var(--border);border-bottom:0"><span>剩下的是日常</span>${money(v.daily, `strong ${v.daily < 0 ? 'red' : 'green'}`)}</div>
+    <div class="row" style="border-top:1px solid var(--border);border-bottom:0"><span>剩下的是日常</span><span style="text-align:right">${money(v.daily, `strong ${v.daily < 0 ? 'red' : 'green'}`)}<span class="under" id="per-day" style="font-size:13px${perDay < 0 ? ';color:var(--red)' : ''}">每天約 ${money(perDay)}</span></span></div>
     ${v.daily < 0 ? '<p class="hint" style="margin-top:0">先留的錢比薪水多，不夠的會用到存款。</p>' : ''}
+    ${yearly.items.length ? `
+    <div class="list-head"><span>每年要繳的</span>${money(yearly.total)}</div>
+    <div class="list" id="yearly">${yearly.items.map((i) => row(i)).join('')}</div>
+    <p class="sub">不會先留，繳的時候從存款付</p>` : ''}
     <button class="row" data-action="trip" role="switch" aria-checked="${!!activeTrip(data)}" style="border-bottom:0"><span>出差中 <span class="sub">暫停每天的額度</span></span><span class="switch ${activeTrip(data) ? 'on' : ''}"></span></button>
   </div>`;
 }
@@ -141,17 +148,19 @@ function openItem(ctx, id, newGroup, after) {
   const item = id ? data.items.find((i) => i.id === id) : null;
   const group = item ? item.group : newGroup;
   const isSub = group === 'sub';
-  const hasOverride = !!item && !!period && id in period.overrides;
+  const hasOverride = !!item && item.cycle !== 'yearly' && !!period && id in period.overrides;
   // 每期的項目顯示這期的金額；每年的項目一律填全年金額
-  const shown = !item ? '' : (item.cycle !== 'yearly' && hasOverride ? period.overrides[id] : item.amount);
+  const shown = !item ? '' : (hasOverride ? period.overrides[id] : item.amount);
   const f = {
     name: item ? item.name : '', amount: item ? String(shown) : '',
-    cycle: item ? item.cycle : 'period', dueMonth: (item && item.dueMonth) || Number(ctx.today.slice(5, 7)), mode: item ? item.mode : 'single',
+    cycle: item ? item.cycle : 'period', dueMonth: (item && item.dueMonth) || Number(ctx.today.slice(5, 7)), 
+    // 每期的訂閱預設自動扣款（每年的訂閱改成每期時也是）
+    mode: isSub && (!item || item.cycle === 'yearly') ? 'auto' : (item ? item.mode : 'single'),
   };
   const amount = () => parseAmount(f.amount || '0');
   const amountChanged = () => !!item && amount() !== shown;
-  // 只有改每期、每年項目的金額，才分「只改這期」和「以後都改」
-  const twoWays = () => amountChanged() && !!period && f.cycle === item.cycle && f.cycle !== 'once';
+  // 只有改每期項目的金額，才分「只改這期」和「以後都改」
+  const twoWays = () => amountChanged() && !!period && f.cycle === item.cycle && f.cycle === 'period';
 
   // 把表單套到資料上。scope：'this' 只改這期、'always' 以後都改
   function apply(d, scope) {
@@ -163,18 +172,21 @@ function openItem(ctx, id, newGroup, after) {
       d.items.push(it);
     }
     it.name = f.name.trim();
-    it.mode = f.mode;
+    const wasAuto = it.mode === 'auto';
+    it.mode = f.cycle === 'yearly' && f.mode === 'auto' ? 'single' : f.mode;   // 每年的項目不適用自動扣款
+    if (p && item && wasAuto !== (it.mode === 'auto')) delete p.cuts[id];   // 換成（或換掉）自動扣款，這期對帳時少留的就不算了
     if (f.cycle !== it.cycle) it.oncePeriodId = f.cycle === 'once' && p ? p.id : null;
     const cycleChanged = !!item && f.cycle !== item.cycle;
     it.cycle = f.cycle;
     it.dueMonth = f.cycle === 'yearly' ? f.dueMonth : null;
     if (item && !cycleChanged && !amountChanged()) return;
     if (scope === 'this') {
-      p.overrides[id] = f.cycle === 'yearly' ? Math.round(amount() / 12) : amount();
+      p.overrides[id] = amount();
       if (p.overrides[id] === itemBase(it)) delete p.overrides[id];
     } else {
       it.amount = amount();
       if (p && item) delete p.overrides[id];
+      if (p && cycleChanged) delete p.cuts[id];   // 換了週期，這期對帳時少留的就不算了
     }
   }
 
@@ -200,10 +212,11 @@ function openItem(ctx, id, newGroup, after) {
     const out = [];
     const cur = currentView(data, ctx.today).items.find((i) => i.id === id);
     if (hasOverride) out.push(`<p class="hint">平常每期留 ${formatAmount(itemBase(item))}，只有這期留 ${formatAmount(period.overrides[id])}。</p><button class="btn small" data-action="restore">恢復平常的金額</button>`);
-    if (period && item.mode !== 'single' && cur && cur.remaining > 0 && cur.paid + cur.reserved > 0) {
+    if (period && item.mode !== 'single' && cur && !cur.auto && cur.remaining > 0 && cur.paid + cur.reserved > 0) {
       out.push(`<button class="btn small" data-action="release" style="margin-top:8px">這期用不到了，剩下的 ${formatAmount(cur.remaining)} 回到日常</button>`);
     }
-    out.push('<div class="grid2" style="margin-top:8px"><button class="btn small" data-action="move" data-dir="-1">↑ 往上移</button><button class="btn small" data-action="move" data-dir="1">↓ 往下移</button></div>');
+    // 每年的項目依繳費月份排列，不用調整順序
+    if (item.cycle !== 'yearly') out.push('<div class="grid2" style="margin-top:8px"><button class="btn small" data-action="move" data-dir="-1">↑ 往上移</button><button class="btn small" data-action="move" data-dir="1">↓ 往下移</button></div>');
     if (period && hasEntriesIn(data, id, index)) {
       if (item.cycle === 'once') out.push('<p class="hint" style="text-align:center">這期已經有記帳，不能刪除。下一期就會消失。</p>');
       else if (item.endedAfterPeriodId) out.push('<button class="link green center" data-action="unend">下期照常出現</button>');
@@ -218,8 +231,8 @@ function openItem(ctx, id, newGroup, after) {
       <label class="field" style="margin-top:8px"><span>名稱</span><input class="input" type="text" data-f="name" value="${escapeHtml(f.name)}" autocomplete="off" maxlength="20"></label>
       <label class="field"><span>${f.cycle === 'yearly' ? '全年金額' : '金額'}</span>${amountInput('amount', f.amount)}</label>
       <div class="field"><span>多久一次</span><div class="${isSub ? 'grid2' : 'grid3'}">${chips('cycle', [['period', '每期'], ['yearly', '每年'], ...(isSub ? [] : [['once', '只有這期']])], f.cycle)}</div></div>
-      ${f.cycle === 'yearly' ? `<label class="field"><span>哪個月繳（每期先留 1/12）</span><select class="input" data-f="dueMonth">${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${f.dueMonth === i + 1 ? 'selected' : ''}>${i + 1} 月</option>`).join('')}</select></label>` : ''}
-      ${isSub ? '' : `<div class="field"><span>怎麼付</span><div class="grid3">${chips('mode', Object.entries(MODE), f.mode)}</div></div>`}
+      ${f.cycle === 'yearly' ? `<label class="field"><span>哪個月繳</span><select class="input" data-f="dueMonth">${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${f.dueMonth === i + 1 ? 'selected' : ''}>${i + 1} 月</option>`).join('')}</select></label><p class="sub">不會先留，繳的時候從存款付</p>` : ''}
+      ${f.cycle === 'yearly' ? '' : `<div class="field"><span>怎麼付</span><div class="grid2">${chips('mode', Object.entries(MODE), f.mode)}</div></div>${f.mode === 'auto' ? '<p class="sub">只先留錢，不用記帳，跟分期一樣</p>' : ''}`}
       <div id="effect" style="min-height:24px;margin:20px 0 16px;padding-top:14px;border-top:1px solid var(--border);font-size:15px">${effectHtml()}</div>
       <div id="buttons">${buttonsHtml()}</div>
       <div style="margin-top:12px">${extraHtml()}</div>`,
@@ -248,13 +261,13 @@ function openItem(ctx, id, newGroup, after) {
       } else if (action === 'unend') {
         ctx.commit(() => { item.endedAfterPeriodId = null; });
       } else if (action === 'delete') {
-        if (!confirm(`刪除「${item.name}」？${period ? '這期先留的錢會回到日常。' : ''}`)) return;
+        if (!confirm(`刪除「${item.name}」？${period && item.cycle !== 'yearly' ? '這期先留的錢會回到日常。' : ''}`)) return;
         ctx.commit((d) => {
           d.items = d.items.filter((i) => i.id !== id);
           if (period) { delete period.overrides[id]; delete period.cuts[id]; }
         });
       } else if (action === 'move') {
-        moveInList(ctx, currentView(data, ctx.today).items.filter((i) => i.group === group).map((i) => i.id), id, Number(btn.dataset.dir));
+        moveInList(ctx, currentView(data, ctx.today).items.filter((i) => i.group === group && i.cycle !== 'yearly').map((i) => i.id), id, Number(btn.dataset.dir));
         after();
         return;
       }
