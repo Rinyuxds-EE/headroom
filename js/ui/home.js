@@ -1,7 +1,7 @@
 // 首頁（SPEC 3.4，設計圖 1）
 
 import { currentView, homeState, homeLists, homeReminders, dailyBar, activeTrip, periodEnd, shortDate, weekdayLabel, formatAmount } from '../calc.js';
-import { escapeHtml, money } from './dom.js';
+import { escapeHtml, money, toast } from './dom.js';
 import { openTrip } from './trip.js';
 
 let subsOpen = false;
@@ -11,12 +11,16 @@ export function renderHome(el, ctx) {
   el.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
-    const { action, id, amount, to } = btn.dataset;
+    const { action, id, amount, to, date } = btn.dataset;
     if (action === 'go') ctx.go(to);
-    else if (action === 'pay') ctx.openAdd({ itemId: id, amount: Number(amount) || null });
+    else if (action === 'pay') ctx.openAdd({ itemId: id, amount: Number(amount) || null, date: date || null });
     else if (action === 'show') ctx.showEntry(id);
     else if (action === 'subs') { subsOpen = !subsOpen; draw(); } else if (action === 'trip') openTrip(ctx, draw);
-    else if (action === 'hide-check') {
+    else if (action === 'skip-settle') {
+      ctx.commit((d) => { const p = d.periods[d.periods.length - 1]; p.settleSkipped = [...(p.settleSkipped || []), id]; });
+      draw();
+      toast('這期不提醒了。要恢復，到計畫頁點這個項目');
+    } else if (action === 'hide-check') {
       ctx.commit((d) => { d.periods[d.periods.length - 1].checkReminderHidden = true; });
       draw();
     }
@@ -54,11 +58,19 @@ function pageHtml(ctx) {
 }
 
 function remindersHtml(r, data) {
-  const out = r.yearly.map((i) => `<div class="notice"><button data-action="pay" data-id="${i.id}" data-amount="${i.amount}">${Number(i.nextMonth.slice(5))} 月要繳${escapeHtml(i.name)} ${money(i.amount)}，從存款付 ›</button></div>`);
+  const out = r.settle ? [settleHtml(r.settle)] : [];
+  r.yearly.forEach((i) => out.push(`<div class="notice"><button data-action="pay" data-id="${i.id}" data-amount="${i.amount}">${Number(i.nextMonth.slice(5))} 月要繳${escapeHtml(i.name)} ${money(i.amount)}，從存款付 ›</button></div>`));
   r.rest.forEach((i) => out.push(`<div class="notice"><button data-action="pay" data-id="${i.id}" data-amount="${i.remaining}">${escapeHtml(i.name)}還剩 ${money(i.remaining)}，今天匯 ›</button></div>`));
   if (r.check) out.push('<div class="notice"><button data-action="go" data-to="check-form">帳單出來了，可以對帳 ›</button><button class="close" data-action="hide-check" aria-label="這期不再提醒">✕</button></div>');
   if (r.backup) out.push(`<div class="notice"><button data-action="go" data-to="settings">${data.settings.lastBackupAt ? '超過 30 天沒備份了' : '還沒備份過'}，去匯出一份 ›</button></div>`);
   return out.join('');
+}
+
+// 結算提醒（SPEC 4.6）：點項目 = 記一筆；連結不同時，按鈕加上項目名稱才分得出來
+function settleHtml(s) {
+  return `<div class="notice settle"><div class="settle-title">該結算 ${s.month} 月了</div>
+    ${s.items.map((i) => `<div class="settle-row"><button data-action="pay" data-id="${i.id}" data-date="${s.date || ''}">${escapeHtml(i.name)} ›</button><button class="skip" data-action="skip-settle" data-id="${i.id}" aria-label="${escapeHtml(i.name)}這期不用">這期不用</button></div>`).join('')}
+    ${s.links.map((l) => `<a href="${escapeHtml(l.url)}" target="_blank" rel="noopener noreferrer">打開結算表${s.links.length > 1 ? `（${escapeHtml(l.name)}）` : ''}</a>`).join('')}</div>`;
 }
 
 // 先留起來還沒付、已經付了。點一列 = 記帳；點已經付的 = 看那一筆

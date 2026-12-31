@@ -1,6 +1,6 @@
 // 薪水進來：開始新的一期（SPEC 3.1，設計圖 6）
 
-import { closingRest, startPeriod, startDateProblem, defaultNextPayDate, currentView, parseAmount, addDays, isValidDate, formatAmount } from '../calc.js';
+import { closingRest, closingSettle, startPeriod, startDateProblem, defaultNextPayDate, currentView, parseAmount, addDays, isValidDate, formatAmount } from '../calc.js';
 import { newId } from '../storage.js';
 import { escapeHtml, money, dateBox, chips, amountInput, digits, toast, blurOnEnter } from './dom.js';
 
@@ -8,13 +8,17 @@ export function renderPayday(el, ctx) {
   const data = ctx.getData();
   const usual = data.settings.usualSalary;
   const last = data.periods[data.periods.length - 1] || null;
-  const f = { salary: usual ? String(usual) : '', extraTo: 'savings', start: ctx.today, next: defaultNextPayDate(ctx.today, data.settings.payDay), nextEdited: false, rest: {} };
+  const f = { salary: usual ? String(usual) : '', extraTo: 'savings', start: ctx.today, next: defaultNextPayDate(ctx.today, data.settings.payDay), nextEdited: false, rest: {}, settle: {} };
 
   const problem = () => startDateProblem(f.start, ctx.today, data.periods) || (f.next <= f.start ? '下次領薪日要晚於入帳日' : null);
-  const rest = () => (last && !startDateProblem(f.start, ctx.today, data.periods) ? closingRest(data, f.start) : []);
+  const canClose = () => !!last && !startDateProblem(f.start, ctx.today, data.periods);
+  const settle = () => (canClose() ? closingSettle(data, f.start) : []);
+  // 要填結算金額的項目，不再另外問「匯了嗎」
+  const rest = () => { const ids = settle().map((s) => s.id); return canClose() ? closingRest(data, f.start).filter((r) => !ids.includes(r.id)) : []; };
   const input = (id) => ({
     id, salary: parseAmount(f.salary || '0') || 0, extraTo: f.extraTo, startDate: f.start, nextPayDate: f.next,
-    rest: Object.fromEntries(rest().map((r) => [r.id, f.rest[r.id] || 'paid'])), makeId: newId, nowIso: ctx.nowIso(),
+    rest: Object.fromEntries(rest().map((r) => [r.id, f.rest[r.id] || 'paid'])),
+    settle: Object.fromEntries(settle().map((s) => [s.id, parseAmount(f.settle[s.id] || '0') || 0])), makeId: newId, nowIso: ctx.nowIso(),
   });
 
   // 比平常多：問放哪裡（還沒設定平常的薪水時不問）
@@ -40,13 +44,16 @@ export function renderPayday(el, ctx) {
       </div>
       <p class="hint">遇到假日會提早，記得改。</p>
       ${rest().map((r) => `<div class="card" style="margin-top:16px"><div>上一期${escapeHtml(r.name)}還剩 ${money(r.remaining)}，匯了嗎？</div><div class="grid2" style="margin-top:12px">${chips(`rest:${r.id}`, [['paid', '匯了，記上一期'], ['keep', '沒匯，留存款']], f.rest[r.id] || 'paid')}</div></div>`).join('')}
+      ${settle().map((s) => `<label class="card" style="display:block;margin-top:16px"><span>上一期${escapeHtml(s.name)}結算多少？</span><span class="hint" style="display:block;margin:4px 0 10px">記在上一期最後一天。還沒結算可以留空</span>${amountInput(`settle:${s.id}`, f.settle[s.id] || '', '可以不填')}</label>`).join('')}
       <div class="bottom"><div id="result">${resultHtml()}</div><button class="btn primary" data-action="start" style="margin-top:14px">開始新的一期</button></div>
     </div>`;
   };
 
   blurOnEnter(el);
   el.addEventListener('input', (e) => {
-    if (e.target.dataset.f !== 'salary') return;
+    const key = e.target.dataset.f || '';
+    if (key.startsWith('settle:')) { f.settle[key.slice(7)] = e.target.value = digits(e.target.value, 7); return; }
+    if (key !== 'salary') return;
     f.salary = e.target.value = digits(e.target.value);
     el.querySelector('#extra').innerHTML = extraHtml();
     el.querySelector('#result').innerHTML = resultHtml();

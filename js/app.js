@@ -45,7 +45,7 @@ const ctx = {
     if (location.hash === `#${route}`) render();
     else location.hash = route;
   },
-  // 記一筆。options：{ entry } 編輯；{ itemId, amount } 從首頁的一列帶入
+  // 記一筆。options：{ entry } 編輯；{ itemId, amount, date } 從首頁的一列、提醒帶入
   openAdd: (options = {}) => {
     if (state.data.periods.length === 0) {
       toast('先按「薪水進來」，開始第一期');

@@ -77,12 +77,14 @@ export function validateV3(data) {
     if (!Array.isArray(data[key])) return `${key} 不是陣列`;
   }
   const itemOk = (i) => isObject(i) && isText(i.id) && isText(i.name) && isAmount(i.amount) && ['plan', 'sub'].includes(i.group)
-    && ['period', 'yearly', 'once'].includes(i.cycle) && ['single', 'multi', 'rest', 'auto'].includes(i.mode);
+    && ['period', 'yearly', 'once'].includes(i.cycle) && ['single', 'multi', 'rest', 'auto'].includes(i.mode)
+    && (i.settleRemind === undefined || typeof i.settleRemind === 'boolean') && (i.settleUrl === undefined || isText(i.settleUrl));
   if (!data.items.every(itemOk)) return '計畫項目格式錯誤';
   if (!data.installments.every((i) => isObject(i) && isText(i.id) && isText(i.name) && isAmount(i.amountPerPeriod) && isInt(i.periods)
     && isMonth(i.firstMonth) && isAmountMap(i.overrides))) return '分期格式錯誤';
   if (!data.periods.every((p) => isObject(p) && isText(p.id) && isDate(p.startDate) && isDate(p.nextPayDate) && p.startDate < p.nextPayDate
     && isAmount(p.salary) && isAmountMap(p.overrides) && isAmountMap(p.cuts) && Array.isArray(p.checks)
+    && (p.settleSkipped === undefined || (Array.isArray(p.settleSkipped) && p.settleSkipped.every(isText)))
     && p.checks.every((c) => isObject(c) && isDate(c.date) && isInt(c.actual) && Array.isArray(c.cards) && c.cards.every(isCardRow))
     && (p.checkDraft === null || (isObject(p.checkDraft) && Array.isArray(p.checkDraft.cards) && p.checkDraft.cards.every(isCardRow)))
     && (p.snapshot === null || (isObject(p.snapshot) && isObject(p.snapshot.plan) && Array.isArray(p.snapshot.plan.items))))) return '期的格式錯誤';

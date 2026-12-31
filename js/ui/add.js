@@ -6,8 +6,8 @@ import { escapeHtml, dateLabel, chips, toast, blurOnEnter } from './dom.js';
 
 let isOpen = false;
 
-// options：{ entry } 編輯；{ itemId, amount } 從首頁的一列帶入
-export function openAdd(ctx, { entry = null, itemId = null, amount = null } = {}) {
+// options：{ entry } 編輯；{ itemId, amount, date } 從首頁的一列、提醒帶入
+export function openAdd(ctx, { entry = null, itemId = null, amount = null, date = null } = {}) {
   if (isOpen) return;
   isOpen = true;
   const data = ctx.getData();
@@ -17,7 +17,7 @@ export function openAdd(ctx, { entry = null, itemId = null, amount = null } = {}
     item: entry.itemId, overTo: entry.overTo, date: entry.date, note: entry.note,
   } : {
     amount: amount ? String(amount) : '', source: itemId ? 'item' : 'daily', daily: last.daily, savings: last.savings,
-    item: itemId || last.item, overTo: null, date: ctx.today, note: '',
+    item: itemId || last.item, overTo: null, date: date || ctx.today, note: '',
   };
 
   // 目前表單的內容。overTo 沒選過時用預設（每年一次的項目 → 存款，其他 → 日常）

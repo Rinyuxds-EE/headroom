@@ -2,7 +2,7 @@
 
 import {
   currentView, isInstallmentFinished, installmentAmount, monthOf, addMonths, hasEntriesIn, itemBase, releaseAmount,
-  activeTrip, yearlyPlan, dueMonthLabel, dailyPerDay, addDays, shortDate, parseAmount, formatAmount, isValidDate,
+  activeTrip, yearlyPlan, dueMonthLabel, dailyPerDay, canSettle, cleanUrl, addDays, shortDate, parseAmount, formatAmount, isValidDate,
 } from '../calc.js';
 import { newId } from '../storage.js';
 import { escapeHtml, money, dateLabel, dateBox, chips, amountInput, digits, openSheet, toast } from './dom.js';
@@ -153,11 +153,13 @@ function openItem(ctx, id, newGroup, after) {
   const shown = !item ? '' : (hasOverride ? period.overrides[id] : item.amount);
   const f = {
     name: item ? item.name : '', amount: item ? String(shown) : '',
-    cycle: item ? item.cycle : 'period', dueMonth: (item && item.dueMonth) || Number(ctx.today.slice(5, 7)), 
+    cycle: item ? item.cycle : 'period', dueMonth: (item && item.dueMonth) || Number(ctx.today.slice(5, 7)),
+    remind: !!item && item.settleRemind === true, url: (item && item.settleUrl) || '',
     // 每期的訂閱預設自動扣款（每年的訂閱改成每期時也是）
     mode: isSub && (!item || item.cycle === 'yearly') ? 'auto' : (item ? item.mode : 'single'),
   };
   const amount = () => parseAmount(f.amount || '0');
+  const settleOk = () => canSettle({ group, cycle: f.cycle, mode: f.mode });
   const amountChanged = () => !!item && amount() !== shown;
   // 只有改每期項目的金額，才分「只改這期」和「以後都改」
   const twoWays = () => amountChanged() && !!period && f.cycle === item.cycle && f.cycle === 'period';
@@ -179,6 +181,7 @@ function openItem(ctx, id, newGroup, after) {
     const cycleChanged = !!item && f.cycle !== item.cycle;
     it.cycle = f.cycle;
     it.dueMonth = f.cycle === 'yearly' ? f.dueMonth : null;
+    if (settleOk()) { it.settleRemind = f.remind; it.settleUrl = cleanUrl(f.url) || ''; }
     if (item && !cycleChanged && !amountChanged()) return;
     if (scope === 'this') {
       p.overrides[id] = amount();
@@ -215,6 +218,9 @@ function openItem(ctx, id, newGroup, after) {
     if (period && item.mode !== 'single' && cur && !cur.auto && cur.remaining > 0 && cur.paid + cur.reserved > 0) {
       out.push(`<button class="btn small" data-action="release" style="margin-top:8px">這期用不到了，剩下的 ${formatAmount(cur.remaining)} 回到日常</button>`);
     }
+    if (period && item.settleRemind && canSettle(item) && (period.settleSkipped || []).includes(id)) {
+      out.push('<button class="btn small" data-action="unskip" style="margin-top:8px">這期按過「這期不用」，恢復結算提醒</button>');
+    }
     // 每年的項目依繳費月份排列，不用調整順序
     if (item.cycle !== 'yearly') out.push('<div class="grid2" style="margin-top:8px"><button class="btn small" data-action="move" data-dir="-1">↑ 往上移</button><button class="btn small" data-action="move" data-dir="1">↓ 往下移</button></div>');
     if (period && hasEntriesIn(data, id, index)) {
@@ -233,6 +239,8 @@ function openItem(ctx, id, newGroup, after) {
       <div class="field"><span>多久一次</span><div class="${isSub ? 'grid2' : 'grid3'}">${chips('cycle', [['period', '每期'], ['yearly', '每年'], ...(isSub ? [] : [['once', '只有這期']])], f.cycle)}</div></div>
       ${f.cycle === 'yearly' ? `<label class="field"><span>哪個月繳</span><select class="input" data-f="dueMonth">${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${f.dueMonth === i + 1 ? 'selected' : ''}>${i + 1} 月</option>`).join('')}</select></label><p class="sub">不會先留，繳的時候從存款付</p>` : ''}
       ${f.cycle === 'yearly' ? '' : `<div class="field"><span>怎麼付</span><div class="grid2">${chips('mode', Object.entries(MODE), f.mode)}</div></div>${f.mode === 'auto' ? '<p class="sub">只先留錢，不用記帳，跟分期一樣</p>' : ''}`}
+      ${settleOk() ? `<button class="row" data-action="remind" role="switch" aria-checked="${f.remind}" style="margin-top:12px;border-bottom:0"><span>領薪前提醒我結算</span><span class="switch ${f.remind ? 'on' : ''}"></span></button>
+      ${f.remind ? `<label class="field" style="margin-top:4px"><span>結算連結</span><input class="input" type="url" inputmode="url" data-f="url" value="${escapeHtml(f.url)}" placeholder="貼上網址，可以不填" autocomplete="off" autocapitalize="off" spellcheck="false"></label>` : ''}` : ''}
       <div id="effect" style="min-height:24px;margin:20px 0 16px;padding-top:14px;border-top:1px solid var(--border);font-size:15px">${effectHtml()}</div>
       <div id="buttons">${buttonsHtml()}</div>
       <div style="margin-top:12px">${extraHtml()}</div>`,
@@ -247,9 +255,13 @@ function openItem(ctx, id, newGroup, after) {
     onClick: (btn, sheet) => {
       const { action, pick, v } = btn.dataset;
       if (pick) { f[pick] = v; sheet.draw(); return; }
+      if (action === 'remind') { f.remind = !f.remind; sheet.draw(); return; }
       if (action === 'this' || action === 'always') {
         if (!f.name.trim()) { toast('請填名稱', 'error'); return; }
+        if (settleOk() && f.remind && cleanUrl(f.url) === null) { toast('結算連結不是正確的網址', 'error'); return; }
         ctx.commit((d) => apply(d, action));
+      } else if (action === 'unskip') {
+        ctx.commit(() => { period.settleSkipped = period.settleSkipped.filter((x) => x !== id); });
       } else if (action === 'restore') {
         ctx.commit(() => { delete period.overrides[id]; });
       } else if (action === 'release') {

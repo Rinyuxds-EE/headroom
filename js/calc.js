@@ -82,6 +82,18 @@ export function formatAmount(n) {
   return String(n).replace('-', '−').replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
+// 使用者貼的網址：沒有寫 http 的補上 https://；空的回傳空字串；不是 http、https 的網址回傳 null
+export function cleanUrl(text) {
+  const s = String(text || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:/i.test(s) ? s : `https://${s}`);
+    return ['http:', 'https:'].includes(u.protocol) && u.hostname.includes('.') ? u.href : null;
+  } catch (err) {
+    return null;
+  }
+}
+
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const sumBy = (list, fn) => list.reduce((s, x) => s + fn(x), 0);
 
@@ -314,6 +326,56 @@ export function closingRest(data, startDate) {
     .map((i) => ({ id: i.id, name: i.name, remaining: i.remaining }));
 }
 
+// ───────────── 4.6 結算提醒 ─────────────
+
+// 可以開「領薪前提醒我結算」的項目：每期、只有這期的計畫項目（訂閱、每年、自動扣款不適用）
+export function canSettle(item) {
+  return item.group === 'plan' && item.cycle !== 'yearly' && !isAutoPay(item);
+}
+
+// 從哪天開始提醒：下次領薪日前 3 天、下次領薪日那個月的 1 號，取較晚的
+export function settleStart(nextPayDate) {
+  const before = addDays(nextPayDate, -3);
+  const first = `${monthOf(nextPayDate)}-01`;
+  return before > first ? before : first;
+}
+
+// 目前這一期開了提醒、還沒處理的項目：from（含）之後有記帳就算處理完；這期按過「這期不用」的不算
+function pendingSettle(data, from) {
+  const index = data.periods.length - 1;
+  const skipped = data.periods[index].settleSkipped || [];
+  return data.items
+    .filter((i) => i.settleRemind === true && canSettle(i) && isItemActive(i, data.periods, index) && !skipped.includes(i.id)
+      && !data.entries.some((e) => e.source === 'item' && e.itemId === i.id && e.date >= from))
+    .sort(byOrder)
+    .map((i) => ({ id: i.id, name: i.name, url: cleanUrl(i.settleUrl) || '' }));
+}
+
+// 首頁的結算提醒；不用提醒時是 null
+// month：這一期開始日的月份。links：相同的連結只留一個。
+// date：過了領薪日還沒開始新的一期時，記帳先帶入這期最後一天（不然會跑到新的一期）；其他是 null，用今天
+export function settleReminder(data, today) {
+  const period = data.periods[data.periods.length - 1];
+  if (!period) return null;
+  const from = settleStart(period.nextPayDate);
+  const items = today >= from ? pendingSettle(data, from) : [];
+  if (!items.length) return null;
+  const end = periodEnd(period);
+  return {
+    month: Number(period.startDate.slice(5, 7)), items,
+    links: items.filter((i, n) => i.url && items.findIndex((x) => x.url === i.url) === n).map((i) => ({ url: i.url, name: i.name })),
+    date: today > end && end >= from ? end : null,
+  };
+}
+
+// 「薪水進來」時還沒處理的結算（假設新的一期從 startDate 開始）。提早領薪時，開始日也跟著提早
+export function closingSettle(data, startDate) {
+  const period = data.periods[data.periods.length - 1];
+  if (!period) return [];
+  const [a, b] = [settleStart(period.nextPayDate), settleStart(startDate)];
+  return pendingSettle(data, a < b ? a : b);
+}
+
 // 開始日的檢查：不能是未來，要晚於上一期的開始日；可以用回傳 null
 export function startDateProblem(date, today, periods) {
   if (!isValidDate(date)) return '日期格式不正確';
@@ -324,9 +386,10 @@ export function startDateProblem(date, today, periods) {
 }
 
 // 開始新的一期，回傳新的資料（不改原本的）
-// input：{ id, salary, extraTo, startDate, nextPayDate, rest: { itemId: 'paid' | 'keep' }, makeId, nowIso }
+// input：{ id, salary, extraTo, startDate, nextPayDate, rest: { itemId: 'paid' | 'keep' }, settle: { itemId: 金額 }, makeId, nowIso }
 export function startPeriod(data, input) {
   const rest = closingRest(data, input.startDate);
+  const settle = closingSettle(data, input.startDate);
   const d = clone(data);
   const prevIndex = d.periods.length - 1;
   if (!d.settings.usualSalary) d.settings.usualSalary = input.salary;
@@ -339,6 +402,15 @@ export function startPeriod(data, input) {
       d.entries.push({
         id: input.makeId(), amount: r.remaining, date: addDays(input.startDate, -1), note: '', createdAt: input.nowIso,
         source: 'item', itemId: r.id, tag: null, overTo: 'daily',
+      });
+    }
+    // 上一期的結算：有填金額才記，日期是上一期最後一天
+    for (const s of settle) {
+      const amount = (input.settle || {})[s.id];
+      if (!amount) continue;
+      d.entries.push({
+        id: input.makeId(), amount, date: addDays(input.startDate, -1), note: '', createdAt: input.nowIso,
+        source: 'item', itemId: s.id, tag: null, overTo: 'daily',
       });
     }
     prev.snapshot = buildSnapshot(d, prevIndex);
@@ -496,6 +568,7 @@ export function backupReminderDue(lastBackupAt, nowMs, hasEntries) {
 export function homeReminders(data, view, today, nowMs) {
   const period = view.period;
   return {
+    settle: settleReminder(data, today),
     yearly: yearlyPlan(data, view, today).due,
     rest: period && today === periodEnd(period) ? view.items.filter((i) => i.mode === 'rest' && i.remaining > 0) : [],
     check: !!period && period.checks.length === 0 && !period.checkReminderHidden && today >= billDate(period, data.settings.billDay),
