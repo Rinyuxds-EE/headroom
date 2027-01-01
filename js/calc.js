@@ -205,6 +205,20 @@ function livePlan(data, index, today) {
 
 // ───────────── 一期的完整計算（4.1、4.2） ─────────────
 
+// 項目、分期的分類（0–5，沒有就是 null）。過去的期也用現在的分類；已經刪除的用刪除時記在快照裡的
+function tagOf(list, x) {
+  const now = list.find((i) => i.id === x.id) || x;
+  return now.tag ?? null;
+}
+
+// 刪除項目或分期之前，把它的分類記進過去各期的快照。key 是 'items' 或 'installments'；回傳新的 periods
+export function keepDeletedTag(periods, key, x) {
+  if ((x.tag ?? null) === null) return periods;
+  return periods.map((p) => (!p.snapshot ? p : {
+    ...p, snapshot: { ...p.snapshot, plan: { ...p.snapshot.plan, [key]: p.snapshot.plan[key].map((i) => (i.id === x.id ? { ...i, tag: x.tag } : i)) } },
+  }));
+}
+
 // 過去的期（有快照）用快照的計畫，目前這一期用現在的計畫。
 export function periodView(data, index, today) {
   const period = data.periods[index] || null;
@@ -249,7 +263,7 @@ export function periodView(data, index, today) {
     // 一次付清：有任何一筆就算已付；分次用、期末付剩下的：用完才算；自動扣款不用付
     const done = auto ? false : it.mode === 'single' ? own.length > 0 : own.length > 0 && remaining === 0;
     return {
-      ...it, savingsOnly, auto, available, paid, over, remaining, done,
+      ...it, tag: tagOf(data.items, it), savingsOnly, auto, available, paid, over, remaining, done,
       needLeft: it.mode === 'single' && own.length > 0 ? 0 : remaining,   // 對帳「這期還要用」用
       spent: auto ? available + over : paid,   // 明細圓環用：自動扣款用計畫金額，不管有沒有記帳
       entryIds: own.map((e) => e.id),
@@ -269,7 +283,7 @@ export function periodView(data, index, today) {
   const installmentsTotal = sumBy(plan.installments, (i) => i.amount);
 
   return {
-    index, period, ...plan, items, installmentsTotal, entries, overByEntry,
+    index, period, ...plan, items, installments: plan.installments.map((i) => ({ ...i, tag: tagOf(data.installments, i) })), installmentsTotal, entries, overByEntry,
     totalDays, awayDays: away, homeDays, dailyAvailable, dailySpent, overDaily, dailyLeft,
     todaySpent, daysLeft, quota, todayCan: quota - todaySpent,
     tomorrow: daysLeft > 1 ? Math.max(0, Math.floor(dailyLeft / (daysLeft - 1))) : null,   // null = 這期最後一天
@@ -567,29 +581,69 @@ export function homeReminders(data, view, today, nowMs) {
 
 // ───────────── 3.5 明細 ─────────────
 
-// 圓環的分塊：mode = 'daily' 只看日常的六個分類；'all' 日常、每個項目、訂閱、分期、存款
-// 顏色用 colorIndex 決定，跟著分類或項目走，不會因為金額大小改變
+// 圓環的顏色編號：0–5 是六個分類，後面 10 個給不分類的（訂閱、分期、存款、各個項目）。實際的顏色在 donut.js
+export const TAG_COLORS = 6;
+export const OTHER_COLORS = 10;
+
+// 不分類的各塊要用的顏色編號：照固定順序，先用自己的，被用掉了才換還沒用的；全部用完才重複
+function pickColors(others) {
+  const used = new Set();
+  return others.map((p) => {
+    let c = p.want % OTHER_COLORS;
+    for (let n = 0; used.has(c) && n < OTHER_COLORS; n += 1) c = (c + 1) % OTHER_COLORS;
+    used.add(c);
+    return { ...p, colorIndex: TAG_COLORS + c };
+  });
+}
+
+// 顏色不夠而重複時，把跟前一塊同色的換掉（圓環頭尾相連，最後一塊也要跟第一塊比）。分類的顏色不會重複，不會被換
+function separate(parts) {
+  const out = parts.map((p) => ({ ...p }));
+  const n = out.length;
+  for (let i = 1; i < n; i += 1) {
+    const near = [out[i - 1].colorIndex, out[(i + 1) % n].colorIndex];
+    const clash = out[i].colorIndex === near[0] || (i === n - 1 && out[i].colorIndex === near[1]);
+    for (let c = 0; clash && c < OTHER_COLORS; c += 1) {
+      if (!near.includes(TAG_COLORS + c)) { out[i].colorIndex = TAG_COLORS + c; break; }
+    }
+  }
+  return out;
+}
+
+// 圓環的分塊，由大到小。mode = 'daily' 只看日常的六個分類；'all' 依分類合併（SPEC 3.5）
+// 每塊：{ name, amount, colorIndex, ratio, percent }；'all' 的分類另外有 tag（0–5）和組成 items：[{ name, amount }]
 export function breakdown(view, tags, mode) {
-  let parts;
-  if (mode === 'daily') {
-    parts = tags.map((name, i) => ({
-      name, colorIndex: i, amount: sumBy(view.entries.filter((e) => e.source === 'daily' && e.tag === i), (e) => e.amount),
-    }));
-  } else {
-    const plan = view.items.filter((i) => i.group === 'plan').map((i) => ({ name: i.name, amount: i.spent }));
-    parts = [
-      { name: '日常', amount: view.dailySpent },
-      ...plan,
-      { name: '訂閱', amount: sumBy(view.items.filter((i) => i.group === 'sub'), (i) => i.spent) },
-      { name: '分期', amount: view.installmentsTotal },
-      { name: '存款', amount: sumBy(view.entries.filter((e) => e.source === 'savings'), (e) => e.amount) },
-    ].map((p, i) => ({ ...p, colorIndex: i }));
+  const daily = tags.map((name, i) => ({
+    name, colorIndex: i, amount: sumBy(view.entries.filter((e) => e.source === 'daily' && e.tag === i), (e) => e.amount),
+  }));
+  let parts = daily;
+  if (mode !== 'daily') {
+    // 項目用 spent：已經包含超過的部分，不管差額從哪裡付；日常的記帳不含這些，所以不會重複
+    const plan = [
+      ...view.items.map((i) => ({ name: i.name, amount: i.spent, tag: i.tag, group: i.group })),
+      ...view.installments.map((i) => ({ name: i.name, amount: i.amount, tag: i.tag, group: 'inst' })),
+    ];
+    const tagged = daily.map((d, tag) => {
+      const own = plan.filter((p) => p.tag === tag && p.amount > 0).sort((a, b) => b.amount - a.amount);
+      const items = [{ name: '日常', amount: d.amount }, ...own.map((p) => ({ name: p.name, amount: p.amount }))].filter((p) => p.amount > 0);
+      return { ...d, tag, items, amount: sumBy(items, (p) => p.amount) };
+    });
+    const free = (group) => plan.filter((p) => p.tag === null && p.group === group);
+    const others = [
+      { name: '訂閱', want: 0, amount: sumBy(free('sub'), (p) => p.amount) },
+      { name: '分期', want: 1, amount: sumBy(free('inst'), (p) => p.amount) },
+      { name: '存款', want: 2, amount: sumBy(view.entries.filter((e) => e.source === 'savings'), (e) => e.amount) },
+      ...plan.filter((p) => p.group === 'plan').map((p, i) => ({ ...p, want: 3 + i })).filter((p) => p.tag === null)
+        .map((p) => ({ name: p.name, want: p.want, amount: p.amount })),
+    ].filter((p) => p.amount > 0);
+    // 金額一樣時，項目排在訂閱、分期、存款前面
+    const colored = pickColors(others).sort((a, b) => (b.want > 2) - (a.want > 2));
+    parts = [...tagged, ...colored.map(({ want, ...p }) => p)];
   }
   const total = sumBy(parts, (p) => p.amount);
   return {
     total,
-    parts: parts.filter((p) => p.amount > 0)
-      .sort((a, b) => b.amount - a.amount)
+    parts: separate(parts.filter((p) => p.amount > 0).sort((a, b) => b.amount - a.amount))
       .map((p) => ({ ...p, ratio: p.amount / total, percent: Math.round((p.amount / total) * 100) })),
   };
 }

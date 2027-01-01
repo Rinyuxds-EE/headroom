@@ -1,7 +1,9 @@
 // 圖表：明細的圓環（SPEC 3.5）、對帳的帳戶存款折線圖（SPEC 3.6）。自己用 SVG 畫
 
-export const PALETTE = ['#3fb950', '#a99be0', '#3987e5', '#d29922', '#d55181', '#6e7681', '#1f8a7a', '#d98e73'];
-export const colorOf = (index) => PALETTE[index % PALETTE.length];   // 不夠就循環
+// 前 6 個是日常分類，後 10 個是不分類的。編號由 calc.js 的 breakdown 決定，兩邊的數量要一樣
+export const PALETTE = ['#3fb950', '#a99be0', '#3987e5', '#d29922', '#d55181', '#6e7681',
+  '#90f0e0', '#9030c0', '#e6d84a', '#208020', '#f0b0b0', '#5040f0', '#e040d0', '#b06020', '#30d0f0', '#a0a090'];
+export const colorOf = (index) => PALETTE[index];
 
 // parts：[{ ratio, colorIndex }]，從 12 點鐘方向順時針
 export function donutSvg(parts, label) {

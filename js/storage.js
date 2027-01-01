@@ -61,6 +61,7 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 const isText = (v) => typeof v === 'string';
 const isDate = (v) => isText(v) && /^\d{4}-\d{2}-\d{2}$/.test(v);
 const isMonth = (v) => isText(v) && /^\d{4}-(0[1-9]|1[0-2])$/.test(v);
+const isTag = (v) => v === undefined || v === null || (isInt(v) && v >= 0 && v <= 5);   // 計畫項目、分期的分類，選填
 const isDay = (v) => isInt(v) && v >= 1 && v <= 28;
 const isAmountMap = (v) => isObject(v) && Object.values(v).every(isAmount);
 const isCardRow = (c) => isObject(c) && isText(c.name) && (c.amount === null || isAmount(c.amount));
@@ -79,10 +80,10 @@ export function validateV3(data) {
   // v9 的資料可能有結算連結（settleUrl），現在用不到，不檢查
   const itemOk = (i) => isObject(i) && isText(i.id) && isText(i.name) && isAmount(i.amount) && ['plan', 'sub'].includes(i.group)
     && ['period', 'yearly', 'once'].includes(i.cycle) && ['single', 'multi', 'rest', 'auto'].includes(i.mode)
-    && (i.settleRemind === undefined || typeof i.settleRemind === 'boolean');
+    && (i.settleRemind === undefined || typeof i.settleRemind === 'boolean') && isTag(i.tag);
   if (!data.items.every(itemOk)) return '計畫項目格式錯誤';
   if (!data.installments.every((i) => isObject(i) && isText(i.id) && isText(i.name) && isAmount(i.amountPerPeriod) && isInt(i.periods)
-    && isMonth(i.firstMonth) && isAmountMap(i.overrides))) return '分期格式錯誤';
+    && isMonth(i.firstMonth) && isAmountMap(i.overrides) && isTag(i.tag))) return '分期格式錯誤';
   if (!data.periods.every((p) => isObject(p) && isText(p.id) && isDate(p.startDate) && isDate(p.nextPayDate) && p.startDate < p.nextPayDate
     && isAmount(p.salary) && isAmountMap(p.overrides) && isAmountMap(p.cuts) && Array.isArray(p.checks)
     && (p.settleSkipped === undefined || (Array.isArray(p.settleSkipped) && p.settleSkipped.every(isText)))

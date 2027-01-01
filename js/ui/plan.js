@@ -2,7 +2,7 @@
 
 import {
   currentView, isInstallmentFinished, installmentAmount, monthOf, addMonths, hasEntriesIn, itemBase, releaseAmount,
-  activeTrip, yearlyPlan, dueMonthLabel, dailyPerDay, canSettle, addDays, shortDate, parseAmount, formatAmount, isValidDate,
+  activeTrip, yearlyPlan, dueMonthLabel, dailyPerDay, canSettle, keepDeletedTag, addDays, shortDate, parseAmount, formatAmount, isValidDate,
 } from '../calc.js';
 import { newId } from '../storage.js';
 import { escapeHtml, money, dateLabel, dateBox, chips, amountInput, digits, openSheet, toast } from './dom.js';
@@ -29,6 +29,14 @@ export function renderPlan(el, ctx) {
   draw();
 }
 
+// 分類的選單（選填）。value 是分類的索引，空字串是不分類
+const tagField = (tags, tag) => `<label class="field"><span>分類</span><select class="input" data-f="tag"><option value="">不分類</option>${tags.map((t, i) => `<option value="${i}" ${tag === i ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}</select></label>`;
+const readTag = (value) => (value === '' ? null : Number(value));
+// 不分類就不存這個欄位，跟舊資料一樣
+function setTag(target, tag) {
+  if (tag === null) delete target.tag; else target.tag = tag;
+}
+
 // 項目名稱下面的小字
 function itemNote(it, period, data, today) {
   const parts = [];
@@ -37,6 +45,7 @@ function itemNote(it, period, data, today) {
   else if (it.mode !== 'single') parts.push(MODE[it.mode]);
   if (it.cycle === 'once') parts.push('只有這期');
   if (!yearly && period && it.id in period.overrides) parts.push('這期改過');
+  if (it.tag !== null) parts.push(data.settings.tags[it.tag]);
   if (it.cut > 0) parts.push(`對帳時少留 ${formatAmount(it.cut)}`);
   const raw = data.items.find((x) => x.id === it.id);
   if (raw && raw.endedAfterPeriodId) parts.push('下期起不再出現');
@@ -73,7 +82,7 @@ function pageHtml(ctx) {
       ${plan.map((i) => row(i)).join('')}
       ${group('inst', '分期', insts.length, '，自動算已付', v.installmentsTotal, insts.map((i) => {
         const k = v.installments.find((x) => x.id === i.id);
-        return `<button class="row tall child" data-action="inst" data-id="${i.id}"><span>${escapeHtml(i.name)}<span class="under">${k ? `第 ${k.k} 期，共 ${i.periods} 期` : `${i.firstMonth} 開始，共 ${i.periods} 期`}</span></span><span class="n">${formatAmount(installmentAmount(i, month))} ›</span></button>`;
+        return `<button class="row tall child" data-action="inst" data-id="${i.id}"><span>${escapeHtml(i.name)}<span class="under">${k ? `第 ${k.k} 期，共 ${i.periods} 期` : `${i.firstMonth} 開始，共 ${i.periods} 期`}${(i.tag ?? null) === null ? '' : `，${escapeHtml(data.settings.tags[i.tag])}`}</span></span><span class="n">${formatAmount(installmentAmount(i, month))} ›</span></button>`;
       }).join(''), 'inst')}
       ${group('sub', '訂閱', subs.length, '', subs.reduce((s, i) => s + i.reserved, 0), subs.map((i) => row(i, true)).join(''), 'add')}
     </div>
@@ -154,7 +163,7 @@ function openItem(ctx, id, newGroup, after) {
   const f = {
     name: item ? item.name : '', amount: item ? String(shown) : '',
     cycle: item ? item.cycle : 'period', dueMonth: (item && item.dueMonth) || Number(ctx.today.slice(5, 7)),
-    remind: !!item && item.settleRemind === true,
+    remind: !!item && item.settleRemind === true, tag: (item && item.tag) ?? null,
     // 每期的訂閱預設自動扣款（每年的訂閱改成每期時也是）
     mode: isSub && (!item || item.cycle === 'yearly') ? 'auto' : (item ? item.mode : 'single'),
   };
@@ -174,6 +183,7 @@ function openItem(ctx, id, newGroup, after) {
       d.items.push(it);
     }
     it.name = f.name.trim();
+    setTag(it, f.tag);
     const wasAuto = it.mode === 'auto';
     it.mode = f.cycle === 'yearly' && f.mode === 'auto' ? 'single' : f.mode;   // 每年的項目不適用自動扣款
     if (p && item && wasAuto !== (it.mode === 'auto')) delete p.cuts[id];   // 換成（或換掉）自動扣款，這期對帳時少留的就不算了
@@ -239,18 +249,19 @@ function openItem(ctx, id, newGroup, after) {
       <div class="field"><span>多久一次</span><div class="${isSub ? 'grid2' : 'grid3'}">${chips('cycle', [['period', '每期'], ['yearly', '每年'], ...(isSub ? [] : [['once', '只有這期']])], f.cycle)}</div></div>
       ${f.cycle === 'yearly' ? `<label class="field"><span>哪個月繳</span><select class="input" data-f="dueMonth">${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${f.dueMonth === i + 1 ? 'selected' : ''}>${i + 1} 月</option>`).join('')}</select></label><p class="sub">不會先留，繳的時候從存款付</p>` : ''}
       ${f.cycle === 'yearly' ? '' : `<div class="field"><span>怎麼付</span><div class="grid2">${chips('mode', Object.entries(MODE), f.mode)}</div></div>${f.mode === 'auto' ? '<p class="sub">只先留錢，不用記帳，跟分期一樣</p>' : ''}`}
+      ${tagField(data.settings.tags, f.tag)}
       ${settleOk() ? `<button class="row" data-action="remind" role="switch" aria-checked="${f.remind}" style="margin-top:12px;border-bottom:0"><span>領薪前提醒我結算</span><span class="switch ${f.remind ? 'on' : ''}"></span></button>` : ''}
       <div id="effect" style="min-height:24px;margin:20px 0 16px;padding-top:14px;border-top:1px solid var(--border);font-size:15px">${effectHtml()}</div>
       <div id="buttons">${buttonsHtml()}</div>
       <div style="margin-top:12px">${extraHtml()}</div>`,
     onInput: (input, sheet) => {
       if (input.dataset.f === 'amount') input.value = digits(input.value, 7);
-      if (input.dataset.f === 'dueMonth') return;
+      if (input.dataset.f === 'dueMonth' || input.dataset.f === 'tag') return;
       f[input.dataset.f] = input.value;
       sheet.el.querySelector('#effect').innerHTML = effectHtml();
       sheet.el.querySelector('#buttons').innerHTML = buttonsHtml();
     },
-    onChange: (input) => { if (input.dataset.f === 'dueMonth') f.dueMonth = Number(input.value); },
+    onChange: (input) => { if (input.dataset.f === 'dueMonth') f.dueMonth = Number(input.value); else if (input.dataset.f === 'tag') f.tag = readTag(input.value); },
     onClick: (btn, sheet) => {
       const { action, pick, v } = btn.dataset;
       if (pick) { f[pick] = v; sheet.draw(); return; }
@@ -273,6 +284,7 @@ function openItem(ctx, id, newGroup, after) {
       } else if (action === 'delete') {
         if (!confirm(`刪除「${item.name}」？${period && item.cycle !== 'yearly' ? '這期先留的錢會回到日常。' : ''}`)) return;
         ctx.commit((d) => {
+          d.periods = keepDeletedTag(d.periods, 'items', item);
           d.items = d.items.filter((i) => i.id !== id);
           if (period) { delete period.overrides[id]; delete period.cuts[id]; }
         });
@@ -306,8 +318,8 @@ function openInstallment(ctx, id, after) {
   const data = ctx.getData();
   const p = data.periods[data.periods.length - 1];
   const inst = id ? data.installments.find((i) => i.id === id) : null;
-  const f = inst ? { name: inst.name, per: String(inst.amountPerPeriod), periods: String(inst.periods), firstMonth: inst.firstMonth, overrides: { ...inst.overrides } }
-    : { name: '', per: '', periods: '', firstMonth: monthOf(p ? p.startDate : ctx.today), overrides: {} };
+  const f = inst ? { name: inst.name, per: String(inst.amountPerPeriod), periods: String(inst.periods), firstMonth: inst.firstMonth, overrides: { ...inst.overrides }, tag: inst.tag ?? null }
+    : { name: '', per: '', periods: '', firstMonth: monthOf(p ? p.startDate : ctx.today), overrides: {}, tag: null };
   const monthsHtml = () => {
     const n = Math.min(parseAmount(f.periods) || 0, 120);
     return Array.from({ length: n }, (_, i) => addMonths(f.firstMonth, i))
@@ -320,11 +332,13 @@ function openInstallment(ctx, id, after) {
       <label class="field"><span>名稱</span><input class="input" type="text" data-f="name" value="${escapeHtml(f.name)}" autocomplete="off" maxlength="20"></label>
       <div class="grid2"><label class="field"><span>每期金額</span>${amountInput('per', f.per)}</label><label class="field"><span>總期數</span>${amountInput('periods', f.periods)}</label></div>
       <label class="field"><span>第一期月份</span><input class="input n" type="month" data-f="firstMonth" value="${f.firstMonth}"></label>
+      ${tagField(data.settings.tags, f.tag)}
       <details style="margin-top:8px"><summary>某個月金額不一樣</summary>${monthsHtml() || '<p class="hint">先填總期數。</p>'}</details>
       <button class="btn primary" data-action="save" style="margin-top:16px">儲存</button>
       ${inst ? '<button class="link red center" data-action="delete" style="margin-top:8px">刪除這筆分期</button>' : ''}`,
     onInput: (input) => {
       const { f: key, month } = input.dataset;
+      if (key === 'tag') return;
       if (month) {
         input.value = digits(input.value, 7);
         if (input.value === '') delete f.overrides[month]; else f.overrides[month] = Number(input.value);
@@ -336,6 +350,7 @@ function openInstallment(ctx, id, after) {
     },
     // 期數、第一期月份改了，下面的月份清單跟著變
     onChange: (input, sheet) => {
+      if (input.dataset.f === 'tag') { f.tag = readTag(input.value); return; }
       if (input.dataset.month || input.dataset.f === 'name') return;
       const box = sheet.el.querySelector('details');
       if (/^\d{4}-\d{2}$/.test(f.firstMonth)) box.innerHTML = `<summary>某個月金額不一樣</summary>${monthsHtml()}`;
@@ -343,7 +358,7 @@ function openInstallment(ctx, id, after) {
     onClick: (btn, sheet) => {
       if (btn.dataset.action === 'delete') {
         if (!confirm(`刪除分期「${inst.name}」？這期先留的錢會回到日常。`)) return;
-        ctx.commit((d) => { d.installments = d.installments.filter((i) => i.id !== id); });
+        ctx.commit((d) => { d.periods = keepDeletedTag(d.periods, 'installments', inst); d.installments = d.installments.filter((i) => i.id !== id); });
       } else {
         const per = parseAmount(f.per);
         const n = parseAmount(f.periods);
@@ -351,7 +366,7 @@ function openInstallment(ctx, id, after) {
         const last = addMonths(f.firstMonth, n - 1);
         const overrides = Object.fromEntries(Object.entries(f.overrides).filter(([m]) => m >= f.firstMonth && m <= last));
         const values = { name: f.name.trim(), amountPerPeriod: per, periods: n, firstMonth: f.firstMonth, overrides };
-        ctx.commit((d) => { if (inst) Object.assign(inst, values); else d.installments.push({ id: newId(), ...values }); });
+        ctx.commit((d) => { const x = inst || { id: newId() }; Object.assign(x, values); setTag(x, f.tag); if (!inst) d.installments.push(x); });
         if (isInstallmentFinished({ ...values }, monthOf(p ? p.startDate : ctx.today))) toast('這筆分期已經繳完，不會顯示');
       }
       sheet.close();

@@ -282,7 +282,10 @@ select.input {
 .donut-ring { position: relative; flex: none; width: 148px; height: 148px; }
 .donut-ring > div { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
 .legend { flex: 1; min-width: 0; }
-.legend > div { display: flex; align-items: center; gap: 8px; min-height: 30px; font-size: 14px; }
+.donut.top-align { align-items: flex-start; }   /* 圖例展開時圓環不會跟著移動 */
+.legend > div, .legend > button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; font-size: 14px; }
+.legend > button { min-height: 44px; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; }
+.legend > .part { min-height: 26px; padding-left: 18px; font-size: 13px; }
 .legend i, .key i { flex: none; width: 10px; height: 10px; border-radius: 2px; }
 .legend .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .legend .amt { min-width: 50px; text-align: right; }
