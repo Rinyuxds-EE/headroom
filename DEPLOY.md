@@ -1,4 +1,4 @@
-# Headroom v3 部署教學（GitHub 網頁上傳）
+# Headroom 部署教學（GitHub 網頁上傳）
 
 **這次由 Claude 直接推送到 GitHub，你只需要做第 3、4 步。** 第 1、2 步是要自己上傳時才用，全部在 GitHub 網頁上用滑鼠完成。網址不變：`https://rinyuxds-ee.github.io/headroom/`，手機主畫面上的 App 會自動更新。
 
